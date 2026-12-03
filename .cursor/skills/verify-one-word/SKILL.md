@@ -15,12 +15,16 @@ One instance. If `http://localhost:19006` already answers, stop — do not drive
 
 ```bash
 cd <repo>
-CI=1 EXPO_NO_TELEMETRY=1 npx expo start --web --port 19006
+npm ci
+log=/tmp/one-word-expo.log
+CI=1 EXPO_NO_TELEMETRY=1 setsid npx expo start --web --port 19006 > "$log" 2>&1 & pgid=$!
 ```
 
-Save the PID. Ready when the log shows `Waiting on http://localhost:19006` **and** Doctor exits 0. First paint still compiles the bundle; Drive waits on `word-pinyin`.
+Ready when `$log` shows `Waiting on http://localhost:19006` **and** Doctor exits 0. First paint still compiles the bundle; Drive waits on `word-pinyin`.
 
-Teardown: kill that PID. Do not kill by process name.
+`CI=1` disables Metro reloads. After any source edit, tear down and relaunch or you will verify the old bundle.
+
+Teardown: `kill -- -"$pgid"`. That PID is a process-group leader (`setsid`); killing only `npx` leaves Expo serving.
 
 ## Doctor
 
@@ -32,7 +36,7 @@ Exit 0 means the web server is serving this app. Run this after launch, and agai
 
 ## Drive
 
-Chromium must be launched with a fake mic. Without these flags, `getUserMedia` fails, Record is a silent no-op (or shows `error-message`), and the loop never starts — that is a missing launch flag, not an expo-audio limitation.
+Chromium must be launched with a fake mic. Without these flags, Record stays on `aria-label="Record"` and `error-message` appears (no device, or permission denied). Read that message; it is a missing launch flag, not an expo-audio limitation.
 
 ```text
 --use-fake-ui-for-media-stream
@@ -52,6 +56,8 @@ VERIFY_ARTIFACTS=/opt/cursor/artifacts/verify-one-word-$(date +%s) \
   npx playwright test verify-one-word.spec.ts --output /tmp/verify-one-word-playwright
 ```
 
+If `/opt/cursor/artifacts` is not writable, set `VERIFY_ARTIFACTS` to a directory you can write.
+
 ```ts
 import { expect, test } from '@playwright/test';
 import * as fs from 'node:fs';
@@ -61,6 +67,12 @@ const APP = 'http://localhost:19006';
 const ARTIFACTS =
   process.env.VERIFY_ARTIFACTS ?? `/opt/cursor/artifacts/verify-one-word-${Date.now()}`;
 const MAX_ATTEMPTS = 20;
+const MIN_ATTEMPTS = 6;
+
+const toneOf = (syl: string) => {
+  const mark = syl.normalize('NFD').match(/[\u0304\u0301\u030c\u0300]/);
+  return mark ? '\u0304\u0301\u030c\u0300'.indexOf(mark[0]) + 1 : 5;
+};
 
 test.use({
   launchOptions: {
@@ -75,21 +87,25 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
   fs.mkdirSync(ARTIFACTS, { recursive: true });
   const shot = (name: string) => page.screenshot({ path: path.join(ARTIFACTS, name), fullPage: true });
 
+  const pageErrors: string[] = [];
+  page.on('pageerror', (e) => pageErrors.push(e.message));
+
   await page.goto(APP, { waitUntil: 'domcontentloaded', timeout: 60_000 });
 
   const pinyinEl = page.getByTestId('word-pinyin');
   await expect(pinyinEl).toBeVisible({ timeout: 60_000 });
   const pinyin = (await pinyinEl.innerText()).trim();
   expect(pinyin.length).toBeGreaterThan(0);
-  const syllableCount = pinyin.split(/\s+/).length;
-  expect(syllableCount).toBeGreaterThan(0);
 
   const record = page.getByTestId('record-button');
   const result = page.getByTestId('result');
   const tryAgain = page.getByTestId('try-again-button');
   const passed = page.getByTestId('passed');
   const play = page.getByTestId('play-button');
-  const paths = page.locator('svg path');
+  const contours = page.locator('svg:has(line)');
+  const paths = contours.locator('path');
+  const syllableCount = await contours.count();
+  expect(syllableCount).toBeGreaterThan(0);
 
   await expect(record).toBeVisible();
   await expect(paths).toHaveCount(syllableCount);
@@ -98,7 +114,7 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
   let sawFail = false;
   let sawPass = false;
 
-  for (let i = 1; i <= MAX_ATTEMPTS && !(sawFail && sawPass); i += 1) {
+  for (let i = 1; i <= MAX_ATTEMPTS && (i <= MIN_ATTEMPTS || !(sawFail && sawPass)); i += 1) {
     await expect(record).toHaveAttribute('aria-label', 'Record');
     await record.click();
     await expect(record).toHaveAttribute('aria-label', 'Stop recording');
@@ -110,8 +126,29 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
     await expect(page.getByTestId('error-message')).toHaveCount(0);
     await expect(play).toBeVisible();
     await expect(page.getByText(/^syllable /)).toHaveCount(syllableCount);
-    await expect(paths).toHaveCount(syllableCount * 2);
     if (i === 1) await play.click();
+
+    const titles = (await page.getByText(/^syllable /).allInnerTexts()).map((t) =>
+      t.replace(/^syllable /, ''),
+    );
+    const details = await result
+      .getByText(/^(correct|You said (tone [1-4]|the neutral tone)\.)$/)
+      .allInnerTexts();
+    expect(details).toHaveLength(syllableCount);
+    const said = details.map((d) =>
+      d === 'correct' ? null : d.includes('neutral') ? 5 : Number(d.match(/tone (\d)/)![1]),
+    );
+    for (let k = 0; k < syllableCount; k += 1) {
+      if (said[k] === null) continue;
+      expect(said[k], `row ${k} says the target tone`).not.toBe(toneOf(titles[k]));
+      const d = await contours
+        .nth(k)
+        .locator('path')
+        .evaluateAll((ps) => ps.map((x) => (x as Element).getAttribute('d')));
+      expect(d[1], `row ${k} overlay equals target`).not.toBe(d[0]);
+    }
+    await expect(paths).toHaveCount(syllableCount + said.filter((x) => x !== null).length);
+    await expect(passed).toHaveCount(said.every((x) => x === null) ? 1 : 0);
 
     if (await passed.isVisible()) {
       await expect(tryAgain).toHaveCount(0);
@@ -136,6 +173,7 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
   }
 
   await page.getByTestId('history-button').click();
+  await expect(page.getByRole('heading', { name: 'History' })).toBeVisible();
   await expect(page.getByTestId('back-button')).toBeVisible();
   await expect(record).toBeHidden();
   await expect(page.getByText('Nothing here yet.')).toBeVisible();
@@ -145,12 +183,15 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
   await expect(page.getByTestId('back-button')).toHaveCount(0);
 
   await page.getByTestId('settings-button').click();
+  await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
   await expect(page.getByTestId('back-button')).toBeVisible();
   await expect(record).toBeHidden();
   await expect(page.getByText('Nothing here yet.')).toBeVisible();
   await shot('07-settings.png');
   await page.getByTestId('back-button').click();
   await expect(record).toBeVisible();
+
+  expect(pageErrors).toEqual([]);
 });
 ```
 
@@ -169,11 +210,15 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
 | In-app back | `back-button` |
 | Mic / record error | `error-message` |
 
+Tone contours are `svg:has(line)` (grid lines). Do not count `svg path` on the whole page — icon SVGs also have paths. Syllable count is the contour count, not a split of `word-pinyin` (pinyin is joined with no spaces). Overlay paths exist only on wrong syllables.
+
+History and Settings titles are `getByRole('heading', { name })`. Do not tell the screens apart by `back-button` or `Nothing here yet.` — both share those.
+
 Do not click icons by glyph, SVG, or coordinates. Do not use `page.goBack()` — History and Settings are in-memory screens; the URL never changes.
 
-Record, score, retry, and pass are required. Loop until a fail (click Try again, assert reset) and a pass have both been seen, then fail if `MAX_ATTEMPTS` is hit. Stub scoring is random (~0.7 chance each syllable is correct). After a pass, Record stays live and starts a new attempt (no Try again). `startRecording` resets prior results.
+Record, score, retry, and pass are required. Run at least `MIN_ATTEMPTS` scored attempts, and until a fail (click Try again, assert reset) and a pass have both been seen. Fail if `MAX_ATTEMPTS` is hit first. Stub scoring is random (~0.7 chance each syllable is correct). After a pass, Record stays live and starts a new attempt (no Try again).
 
-A Record click that leaves `aria-label` on `Record` means Chromium has no mic device: relaunch with the fake-device flags.
+For each wrong row: the "You said …" tone must not match the target tone read from that syllable's diacritic, the overlay `d` must differ from the target contour, and `passed` is shown exactly when every row says `correct`.
 
 ## Evidence
 
@@ -185,6 +230,6 @@ Proof is this user path on the web build. The stub scorer is the real scorer in 
 
 ## Cleanup
 
-1. Kill the Expo PID saved at launch.
+1. `kill -- -"$pgid"` for the `setsid` group saved at launch.
 2. Remove the throwaway Playwright directory, `/tmp/verify-one-word-playwright`, and any copied spec.
 3. Leave `$VERIFY_ARTIFACTS` in place.

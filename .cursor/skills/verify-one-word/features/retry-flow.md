@@ -4,8 +4,8 @@ After a failing score, Try again clears the attempt so the user can record again
 
 ## Sub-features
 
-- `try-again-button` when the attempt did not pass.
-- Reset: `result` gone, overlay gone, Record idle.
+- `try-again-button` when any syllable is wrong.
+- Reset: `result` gone, overlays gone, Record idle.
 
 ## How to get to it (user POV)
 
@@ -15,11 +15,9 @@ On a failing result, tap Try again.
 
 Preconditions: `result` is visible and `passed` is not.
 
-- **Button.** `await expect(page.getByTestId('try-again-button')).toBeVisible()`.
-- **Reset.** Click it. `await expect(page.getByTestId('result')).toHaveCount(0)`. `await expect(page.locator('svg path')).toHaveCount(syllableCount)`. `await expect(page.getByTestId('record-button')).toHaveAttribute('aria-label', 'Record')`.
-- **Proof.** Screenshot after reset, then record again as part of the required loop.
+Click `try-again-button` and assert reset. This branch is required (at least once in `MIN_ATTEMPTS`). Full assertions: `SKILL.md` Drive, fail arm of the loop.
 
 ## Gotchas
 
-- This branch is required. If twenty scored attempts all pass, fail the run.
+- If twenty scored attempts all pass, fail the run.
 - After a pass there is no Try again; Record starts a new attempt instead.

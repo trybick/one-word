@@ -1,13 +1,13 @@
 # View scoring results
 
-After a recording stops, each syllable gets a verdict and the user's contour is overlaid on the target.
+After a recording stops, each syllable gets a verdict. Wrong syllables get a red contour overlay.
 
 ## Sub-features
 
 - `result` with one `syllable …` row per syllable (`correct` or `You said tone N.` / `You said the neutral tone.`).
-- User contour overlay (second `svg path` per syllable).
+- Overlay path only on wrong syllables (`contours.locator('path')` count is `syllableCount + wrongRows`).
 - `play-button`.
-- Either `try-again-button` or `passed`.
+- Either `try-again-button` or `passed`, matching whether every row is `correct`.
 
 ## How to get to it (user POV)
 
@@ -17,13 +17,10 @@ Stop a recording. Results appear on Today without another tap.
 
 Preconditions: a recording has been stopped in this session.
 
-- **Card.** `await expect(page.getByTestId('result')).toBeVisible()`.
-- **Rows.** `await expect(page.getByText(/^syllable /)).toHaveCount(syllableCount)` where `syllableCount` came from `word-pinyin`.
-- **Overlay.** `await expect(page.locator('svg path')).toHaveCount(syllableCount * 2)`.
-- **Playback.** `await expect(page.getByTestId('play-button')).toBeVisible()`.
-- **Proof.** Screenshot of verdicts plus overlay. Then take the retry or pass branch; both are required across the loop in `SKILL.md`.
+Assert rows, overlay `d` on each wrong row, and that `passed` matches all-correct. Do not stop at counts. Full assertions: `SKILL.md` Drive, inside the attempt loop.
 
 ## Gotchas
 
-- `getByText(/syllable|correct|tone/)` matches several nodes and throws in strict mode. Use `^syllable /` with `toHaveCount`.
+- `svg path` on the whole page also matches icon SVGs. Scope to `svg:has(line)`.
+- `getByText(/syllable|correct|tone/)` matches several nodes and throws in strict mode.
 - The stub scorer ignores audio. Overlay shape is random, not a check of the fake device's samples.

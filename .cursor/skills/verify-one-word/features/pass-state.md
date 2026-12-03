@@ -1,10 +1,10 @@
 # Pass
 
-A passing score shows a Passed badge instead of Try again.
+A passing score (every syllable correct) shows a Passed badge instead of Try again.
 
 ## Sub-features
 
-- `passed` when every syllable is correct and the stub score is at least 0.8.
+- `passed` when every verdict row says `correct`.
 - No `try-again-button`.
 - Record stays enabled and starts a new attempt.
 
@@ -16,12 +16,9 @@ Keep recording until the stub scorer passes.
 
 Preconditions: `result` is visible.
 
-- **Badge.** `await expect(page.getByTestId('passed')).toBeVisible()`.
-- **No retry control.** `await expect(page.getByTestId('try-again-button')).toHaveCount(0)`.
-- **Record still live.** `await expect(page.getByTestId('record-button')).toHaveAttribute('aria-label', 'Record')`. Clicking it records again and clears `result`.
-- **Proof.** Screenshot with `passed` visible.
+`passed` count is 1 iff every row is `correct`. Record remains `aria-label="Record"`. This branch is required. Full assertions: `SKILL.md` Drive, pass arm of the loop.
 
 ## Gotchas
 
 - Pass is not terminal. Do not instruct the user to refresh in order to record again.
-- This branch is required. If twenty scored attempts all fail, fail the run.
+- If twenty scored attempts all fail, fail the run.
