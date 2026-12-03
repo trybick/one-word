@@ -186,5 +186,5 @@ Proof is this user path on the web build. The stub scorer is the real scorer in 
 ## Cleanup
 
 1. Kill the Expo PID saved at launch.
-2. Remove `/tmp/verify-one-word.spec.ts` and `/tmp/verify-one-word-playwright` if you created them.
+2. Remove the throwaway Playwright directory, `/tmp/verify-one-word-playwright`, and any copied spec.
 3. Leave `$VERIFY_ARTIFACTS` in place.
