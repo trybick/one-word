@@ -1,24 +1,16 @@
 package email
 
-import (
-	"fmt"
-	"log"
-)
+import "log"
 
-// Sender sends magic link emails
+// Sender delivers a magic link to an address.
 type Sender interface {
-	SendMagicLink(to, token string) error
+	SendMagicLink(to, link string) error
 }
 
-// DevSender logs magic links to stdout for local development
-type DevSender struct{}
+// Dev writes links to the server log instead of sending mail. Local use only.
+type Dev struct{}
 
-func NewDevSender() *DevSender {
-	return &DevSender{}
-}
-
-func (s *DevSender) SendMagicLink(to, token string) error {
-	link := fmt.Sprintf("http://localhost:8080/auth/verify?token=%s", token)
-	log.Printf("📧 Magic link for %s:\n   %s\n", to, link)
+func (Dev) SendMagicLink(to, link string) error {
+	log.Printf("magic link for %s: %s", to, link)
 	return nil
 }

@@ -1,125 +1,75 @@
-# One-Word Backend
+# one-word backend
 
-Go backend for the one-word Mandarin pronunciation app, providing email magic-link authentication and user history sync.
+Go + Postgres API for email magic-link sign-in and per-user attempt history.
+Standard library `net/http`, `pgx`, plain SQL migrations embedded in the binary
+(`internal/storage/migrations`, applied on start and recorded in `schema_migrations`).
 
-## Architecture
+## Run it
 
-- **Auth**: Magic link email authentication with JWT sessions
-- **Storage**: PostgreSQL via pgx with plain SQL
-- **Email**: Interface-based design with dev implementation (logs links to stdout)
+Requires Go 1.26.11+ (the `go` directive pins a patched toolchain; `go` fetches it automatically) and Docker.
 
-Sessions use JWT (stateless, no DB storage needed) rather than opaque tokens because:
-- Simpler implementation for this use case
-- No session table or cleanup needed
-- Logout handled client-side by discarding the token
-- Sufficient security with proper expiration and secret management
-
-## Running Locally
-
-### Prerequisites
-
-- Go 1.22+
-- Docker & Docker Compose
-
-### Start the database
-
-Using Docker Compose:
 ```bash
 cd backend
-docker-compose up -d
+export POSTGRES_PASSWORD=$(openssl rand -hex 16)   # pick your own; nothing is defaulted
+docker compose up -d
+
+export DATABASE_URL="postgres://oneword:$POSTGRES_PASSWORD@localhost:5432/oneword?sslmode=disable"
+export LINK_BASE_URL="oneword://signin"            # where emailed links point (app deep link or web page)
+export EMAIL_MODE=dev                              # logs links to stdout; the only sender so far
+go run .
 ```
 
-Or install and start PostgreSQL directly:
-```bash
-# Ubuntu/Debian
-sudo apt-get install postgresql postgresql-contrib
-sudo service postgresql start
+The server refuses to start if `DATABASE_URL`, `LINK_BASE_URL` or `EMAIL_MODE` is missing or invalid.
+`PORT` (default `8080`) is the only optional setting.
 
-# Create database and user
-sudo -u postgres psql -c "CREATE DATABASE oneword;"
-sudo -u postgres psql -c "CREATE USER oneword WITH PASSWORD 'oneword_dev';"
-sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE oneword TO oneword;"
-sudo -u postgres psql -d oneword -c "GRANT ALL ON SCHEMA public TO oneword;"
-```
-
-### Run the server
+Sign in, with the link read from the server log:
 
 ```bash
-go run main.go
+curl -X POST localhost:8080/auth/request-link -d '{"email":"you@example.com"}'
+# server log: magic link for you@example.com: oneword://signin?token=<token>
+curl -X POST localhost:8080/auth/verify -d '{"token":"<token>"}'      # -> session_token
+curl localhost:8080/api/me -H "Authorization: Bearer <session_token>"
 ```
 
-The server starts on `http://localhost:8080`.
+## API
 
-### Environment Variables
+| Endpoint | Auth | Notes |
+| --- | --- | --- |
+| `POST /auth/request-link` `{"email"}` | | Emails a single-use link valid for 15 minutes. One per address per minute (`429` + `Retry-After`). |
+| `POST /auth/verify` `{"token"}` | | Redeems the link and returns `{"session_token","user"}`. Any bad link gives the same `400`. |
+| `POST /auth/logout` | session | Deletes the session. |
+| `GET /api/me` | session | |
+| `POST /api/attempts` `{"word_hanzi","word_pinyin","score","passed"}` | session | `score` is required, 0 to 1, stored as `NUMERIC(4,3)`. |
+| `GET /api/history?limit=100` | session | Newest first, max 1000. |
 
-- `DATABASE_URL`: PostgreSQL connection string (default: `postgres://oneword:oneword_dev@localhost:5432/oneword?sslmode=disable`)
-- `JWT_SECRET`: Secret key for signing JWTs (default: `dev-secret-change-in-production`)
-- `PORT`: HTTP port (default: `8080`)
+Sessions are `Authorization: Bearer <token>`.
 
-## API Endpoints
+## Design notes
 
-### Auth
+- **Opaque sessions, not JWT.** Every authenticated request already reads Postgres, so statelessness buys nothing,
+  while a session row gives real logout, expiry (30 days), and removal when a user is deleted. There is no signing secret to manage.
+- **Tokens are 32 random bytes, URL-safe, unpadded, and only their SHA-256 is stored** (magic links and sessions alike).
+- **The emailed link opens the app or a web page, which POSTs the token to `/auth/verify`.** A GET that consumed the token
+  would be burned by email link scanners and prefetchers before the user clicked, and the POST endpoint is all the server needs.
+- Redeeming a link is one `UPDATE ... WHERE used_at IS NULL AND created_at > now() - 15 minutes RETURNING`,
+  in the same transaction that upserts the user and creates the session.
+- Expired links and sessions are deleted every 10 minutes.
 
-**POST /auth/request-link**
-```json
-{
-  "email": "user@example.com"
-}
-```
-Response: Magic link logged to console in dev mode.
+## Tests
 
-**POST /auth/verify**
-```json
-{
-  "token": "<magic-token>"
-}
-```
-Response:
-```json
-{
-  "session_token": "<jwt>",
-  "user": {
-    "id": "<uuid>",
-    "email": "user@example.com"
-  }
-}
-```
-
-### Protected Endpoints (require `Authorization: Bearer <jwt>`)
-
-**GET /api/me**
-
-Returns current user info.
-
-**POST /api/attempts**
-```json
-{
-  "word_hanzi": "你好",
-  "word_pinyin": "nǐ hǎo",
-  "score": 0.95,
-  "passed": true
-}
-```
-
-**GET /api/history?limit=100**
-
-Returns user's attempt history (most recent first).
-
-**POST /api/score-pronunciation** (placeholder)
-
-Future endpoint for proxying pronunciation scoring to cloud API.
-
-## Testing
-
-Run auth token tests:
 ```bash
-go test ./internal/auth/...
+go vet ./... && go test ./...
 ```
 
-## Development
+The API tests need a throwaway database and skip without one (they truncate its tables):
 
-The dev email sender logs magic links to stdout instead of sending real emails:
+```bash
+docker compose exec postgres createdb -U oneword oneword_test
+export TEST_DATABASE_URL="postgres://oneword:$POSTGRES_PASSWORD@localhost:5432/oneword_test?sslmode=disable"
+go test ./... -count=1
 ```
-📧 Magic link for user@example.com:
-   http://localhost:8080/auth/verify?token=abc123...
-```
+
+## Not built yet
+
+A cloud pronunciation scorer proxy belongs next to the handlers in `internal/api`, behind `requireSession`,
+so provider keys stay server-side. Real email delivery is another `email.Sender` plus a new `EMAIL_MODE` case in `main.go`.

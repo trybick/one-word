@@ -1,281 +1,159 @@
 package api
 
 import (
-	"encoding/json"
-	"log"
+	"context"
+	"errors"
 	"net/http"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/oneword/backend/internal/auth"
 	"github.com/oneword/backend/internal/storage"
 )
 
-type RequestLinkRequest struct {
-	Email string `json:"email"`
-}
+const maxWordRunes = 64
 
-type RequestLinkResponse struct {
-	Message string `json:"message"`
+func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token, ok := bearerToken(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		u, err := s.store.SessionUser(r.Context(), auth.Hash(token))
+		if errors.Is(err, storage.ErrNotFound) {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if err != nil {
+			serverError(w, "session lookup", err)
+			return
+		}
+		next(w, r.WithContext(context.WithValue(r.Context(), userKey{}, u)))
+	}
 }
 
 func (s *Server) handleRequestLink(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+	var req struct {
+		Email string `json:"email"`
+	}
+	if !decode(w, r, &req) {
 		return
 	}
-
-	var req RequestLinkRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	if req.Email == "" {
-		respondError(w, http.StatusBadRequest, "email is required")
-		return
-	}
-
-	token, err := auth.GenerateMagicToken()
+	addr, err := auth.NormalizeEmail(req.Email)
 	if err != nil {
-		log.Printf("failed to generate magic token: %v", err)
-		respondError(w, http.StatusInternalServerError, "failed to generate token")
+		writeError(w, http.StatusBadRequest, "invalid email")
 		return
 	}
 
-	if err := s.store.CreateMagicToken(r.Context(), token, req.Email); err != nil {
-		log.Printf("failed to store magic token: %v", err)
-		respondError(w, http.StatusInternalServerError, "failed to create magic link")
-		return
-	}
-
-	if err := s.emailSender.SendMagicLink(req.Email, token); err != nil {
-		log.Printf("failed to send magic link: %v", err)
-		respondError(w, http.StatusInternalServerError, "failed to send email")
-		return
-	}
-
-	respondJSON(w, http.StatusOK, RequestLinkResponse{
-		Message: "Magic link sent to your email",
-	})
-}
-
-type VerifyLinkRequest struct {
-	Token string `json:"token"`
-}
-
-type VerifyLinkResponse struct {
-	SessionToken string `json:"session_token"`
-	User         User   `json:"user"`
-}
-
-type User struct {
-	ID    string `json:"id"`
-	Email string `json:"email"`
-}
-
-func (s *Server) handleVerifyLink(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-
-	var req VerifyLinkRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	if req.Token == "" {
-		respondError(w, http.StatusBadRequest, "token is required")
-		return
-	}
-
-	email, err := s.store.UseMagicToken(r.Context(), req.Token, auth.MagicTokenLifetime)
+	token, hash, err := auth.NewToken()
 	if err != nil {
-		if err == storage.ErrNotFound {
-			respondError(w, http.StatusBadRequest, "invalid token")
-			return
-		}
-		if err == storage.ErrTokenUsed {
-			respondError(w, http.StatusBadRequest, "token already used")
-			return
-		}
-		if err == storage.ErrTokenExpired {
-			respondError(w, http.StatusBadRequest, "token expired")
-			return
-		}
-		log.Printf("failed to use magic token: %v", err)
-		respondError(w, http.StatusInternalServerError, "failed to verify token")
+		serverError(w, "generate token", err)
 		return
 	}
-
-	user, err := s.store.GetOrCreateUser(r.Context(), email)
+	issued, err := s.store.IssueMagicToken(r.Context(), hash, addr, auth.LinkRequestInterval)
 	if err != nil {
-		log.Printf("failed to get or create user: %v", err)
-		respondError(w, http.StatusInternalServerError, "failed to create user session")
+		serverError(w, "issue magic token", err)
+		return
+	}
+	if !issued {
+		w.Header().Set("Retry-After", strconv.Itoa(int(auth.LinkRequestInterval.Seconds())))
+		writeError(w, http.StatusTooManyRequests, "a link was requested recently, try again shortly")
 		return
 	}
 
-	sessionToken, err := auth.GenerateSessionToken(user.ID, user.Email, s.jwtSecret)
+	link := *s.linkBase
+	q := link.Query()
+	q.Set("token", token)
+	link.RawQuery = q.Encode()
+	if err := s.sender.SendMagicLink(addr, link.String()); err != nil {
+		serverError(w, "send magic link", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "check your email for a sign-in link"})
+}
+
+func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Token string `json:"token"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+
+	session, sessionHash, err := auth.NewToken()
 	if err != nil {
-		log.Printf("failed to generate session token: %v", err)
-		respondError(w, http.StatusInternalServerError, "failed to create session")
+		serverError(w, "generate session", err)
 		return
 	}
-
-	respondJSON(w, http.StatusOK, VerifyLinkResponse{
-		SessionToken: sessionToken,
-		User: User{
-			ID:    user.ID,
-			Email: user.Email,
-		},
-	})
-}
-
-type GetMeResponse struct {
-	User User `json:"user"`
-}
-
-func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+	u, err := s.store.Login(r.Context(), auth.Hash(req.Token), sessionHash, auth.MagicLinkTTL, auth.SessionTTL)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeError(w, http.StatusBadRequest, "invalid or expired link")
 		return
 	}
-
-	userID := getUserID(r.Context())
-	user, err := s.store.GetUserByID(r.Context(), userID)
 	if err != nil {
-		if err == storage.ErrNotFound {
-			respondError(w, http.StatusNotFound, "user not found")
-			return
-		}
-		log.Printf("failed to get user: %v", err)
-		respondError(w, http.StatusInternalServerError, "failed to fetch user")
+		serverError(w, "login", err)
 		return
 	}
-
-	respondJSON(w, http.StatusOK, GetMeResponse{
-		User: User{
-			ID:    user.ID,
-			Email: user.Email,
-		},
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"session_token": session, "user": u})
 }
 
-type RecordAttemptRequest struct {
-	WordHanzi  string  `json:"word_hanzi"`
-	WordPinyin string  `json:"word_pinyin"`
-	Score      float64 `json:"score"`
-	Passed     bool    `json:"passed"`
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	token, _ := bearerToken(r)
+	if err := s.store.DeleteSession(r.Context(), auth.Hash(token)); err != nil {
+		serverError(w, "delete session", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
-type RecordAttemptResponse struct {
-	ID          string `json:"id"`
-	AttemptedAt string `json:"attempted_at"`
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"user": userFrom(r.Context())})
 }
 
 func (s *Server) handleRecordAttempt(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+	var req struct {
+		WordHanzi  string   `json:"word_hanzi"`
+		WordPinyin string   `json:"word_pinyin"`
+		Score      *float64 `json:"score"`
+		Passed     bool     `json:"passed"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	if !validWord(req.WordHanzi) || !validWord(req.WordPinyin) {
+		writeError(w, http.StatusBadRequest, "word_hanzi and word_pinyin must be 1-64 characters")
+		return
+	}
+	// Written so that NaN fails the check too.
+	if req.Score == nil || !(*req.Score >= 0 && *req.Score <= 1) {
+		writeError(w, http.StatusBadRequest, "score is required and must be a number from 0 to 1")
 		return
 	}
 
-	var req RecordAttemptRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	if req.WordHanzi == "" || req.WordPinyin == "" {
-		respondError(w, http.StatusBadRequest, "word_hanzi and word_pinyin are required")
-		return
-	}
-
-	userID := getUserID(r.Context())
-	attempt, err := s.store.RecordAttempt(r.Context(), userID, req.WordHanzi, req.WordPinyin, req.Score, req.Passed)
+	a, err := s.store.RecordAttempt(r.Context(), userFrom(r.Context()).ID, req.WordHanzi, req.WordPinyin, *req.Score, req.Passed)
 	if err != nil {
-		log.Printf("failed to record attempt: %v", err)
-		respondError(w, http.StatusInternalServerError, "failed to record attempt")
+		serverError(w, "record attempt", err)
 		return
 	}
-
-	respondJSON(w, http.StatusCreated, RecordAttemptResponse{
-		ID:          attempt.ID,
-		AttemptedAt: attempt.AttemptedAt.Format("2006-01-02T15:04:05Z07:00"),
-	})
+	writeJSON(w, http.StatusCreated, a)
 }
 
-type HistoryItem struct {
-	ID          string  `json:"id"`
-	WordHanzi   string  `json:"word_hanzi"`
-	WordPinyin  string  `json:"word_pinyin"`
-	Score       float64 `json:"score"`
-	Passed      bool    `json:"passed"`
-	AttemptedAt string  `json:"attempted_at"`
-}
-
-type GetHistoryResponse struct {
-	Attempts []HistoryItem `json:"attempts"`
-}
-
-func (s *Server) handleGetHistory(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-
+func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	limit := 100
-	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
-		if l, err := strconv.Atoi(limitStr); err == nil && l > 0 && l <= 1000 {
-			limit = l
-		}
+	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 1000 {
+		limit = n
 	}
-
-	userID := getUserID(r.Context())
-	attempts, err := s.store.GetUserHistory(r.Context(), userID, limit)
+	attempts, err := s.store.ListAttempts(r.Context(), userFrom(r.Context()).ID, limit)
 	if err != nil {
-		log.Printf("failed to get user history: %v", err)
-		respondError(w, http.StatusInternalServerError, "failed to fetch history")
+		serverError(w, "list attempts", err)
 		return
 	}
-
-	items := make([]HistoryItem, len(attempts))
-	for i, a := range attempts {
-		items[i] = HistoryItem{
-			ID:          a.ID,
-			WordHanzi:   a.WordHanzi,
-			WordPinyin:  a.WordPinyin,
-			Score:       a.Score,
-			Passed:      a.Passed,
-			AttemptedAt: a.AttemptedAt.Format("2006-01-02T15:04:05Z07:00"),
-		}
-	}
-
-	respondJSON(w, http.StatusOK, GetHistoryResponse{
-		Attempts: items,
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"attempts": attempts})
 }
 
-// Placeholder for future pronunciation scorer proxy
-// This is where you'd add:
-// POST /api/score-pronunciation
-// - Accept audio data and word info
-// - Forward to cloud pronunciation API (keeping API key server-side)
-// - Return scoring result
-func (s *Server) handleScorePronunciation(w http.ResponseWriter, r *http.Request) {
-	respondError(w, http.StatusNotImplemented, "pronunciation scoring not yet implemented")
-}
-
-type ErrorResponse struct {
-	Error string `json:"error"`
-}
-
-func respondJSON(w http.ResponseWriter, status int, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(data)
-}
-
-func respondError(w http.ResponseWriter, status int, message string) {
-	respondJSON(w, status, ErrorResponse{Error: message})
+func validWord(s string) bool {
+	n := utf8.RuneCountInString(s)
+	return n > 0 && n <= maxWordRunes && !strings.ContainsRune(s, 0)
 }

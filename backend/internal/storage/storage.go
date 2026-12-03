@@ -9,26 +9,21 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var (
-	ErrNotFound      = errors.New("not found")
-	ErrTokenUsed     = errors.New("token already used")
-	ErrTokenExpired  = errors.New("token expired")
-)
+var ErrNotFound = errors.New("not found")
 
 type User struct {
-	ID        string
-	Email     string
-	CreatedAt time.Time
+	ID        string    `json:"id"`
+	Email     string    `json:"email"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type Attempt struct {
-	ID          string
-	UserID      string
-	WordHanzi   string
-	WordPinyin  string
-	Score       float64
-	Passed      bool
-	AttemptedAt time.Time
+	ID          string    `json:"id"`
+	WordHanzi   string    `json:"word_hanzi"`
+	WordPinyin  string    `json:"word_pinyin"`
+	Score       float64   `json:"score"`
+	Passed      bool      `json:"passed"`
+	AttemptedAt time.Time `json:"attempted_at"`
 }
 
 type Store struct {
@@ -39,142 +34,127 @@ func New(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
 }
 
-func (s *Store) CreateMagicToken(ctx context.Context, token, email string) error {
-	_, err := s.pool.Exec(ctx,
-		"INSERT INTO magic_tokens (token, email) VALUES ($1, $2)",
-		token, email,
-	)
+// IssueMagicToken stores the token hash unless a token was already issued for
+// this email within minInterval. It reports whether a token was stored.
+func (s *Store) IssueMagicToken(ctx context.Context, hash []byte, email string, minInterval time.Duration) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+
+	// Serializes concurrent requests for the same email so the check below is exact.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1::text))`, email); err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO magic_tokens (token_hash, email)
+		SELECT $1::bytea, $2::text
+		WHERE NOT EXISTS (
+			SELECT 1 FROM magic_tokens
+			WHERE email = $2::text AND created_at > now() - make_interval(secs => $3::float8)
+		)`, hash, email, minInterval.Seconds())
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, tx.Commit(ctx)
+}
+
+// Login redeems a magic token and creates the user's session in one transaction.
+// It returns ErrNotFound if the token is unknown, already used, or expired.
+func (s *Store) Login(ctx context.Context, magicHash, sessionHash []byte, magicTTL, sessionTTL time.Duration) (User, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return User{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var email string
+	err = tx.QueryRow(ctx, `
+		UPDATE magic_tokens SET used_at = now()
+		WHERE token_hash = $1 AND used_at IS NULL AND created_at > now() - make_interval(secs => $2)
+		RETURNING email`, magicHash, magicTTL.Seconds()).Scan(&email)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	if err != nil {
+		return User{}, err
+	}
+
+	var u User
+	err = tx.QueryRow(ctx, `
+		INSERT INTO users (email) VALUES ($1)
+		ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email
+		RETURNING id, email, created_at`, email).Scan(&u.ID, &u.Email, &u.CreatedAt)
+	if err != nil {
+		return User{}, err
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO sessions (token_hash, user_id, expires_at)
+		VALUES ($1, $2, now() + make_interval(secs => $3))`, sessionHash, u.ID, sessionTTL.Seconds())
+	if err != nil {
+		return User{}, err
+	}
+	return u, tx.Commit(ctx)
+}
+
+// SessionUser returns the user owning an unexpired session, or ErrNotFound.
+func (s *Store) SessionUser(ctx context.Context, hash []byte) (User, error) {
+	var u User
+	err := s.pool.QueryRow(ctx, `
+		SELECT u.id, u.email, u.created_at
+		FROM sessions s JOIN users u ON u.id = s.user_id
+		WHERE s.token_hash = $1 AND s.expires_at > now()`, hash).Scan(&u.ID, &u.Email, &u.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	return u, err
+}
+
+func (s *Store) DeleteSession(ctx context.Context, hash []byte) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE token_hash = $1`, hash)
 	return err
 }
 
-func (s *Store) UseMagicToken(ctx context.Context, token string, maxAge time.Duration) (string, error) {
-	var email string
-	var createdAt time.Time
-	var used bool
-
-	err := s.pool.QueryRow(ctx,
-		"SELECT email, created_at, used FROM magic_tokens WHERE token = $1",
-		token,
-	).Scan(&email, &createdAt, &used)
-
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return "", ErrNotFound
-		}
-		return "", err
-	}
-
-	if used {
-		return "", ErrTokenUsed
-	}
-
-	if time.Since(createdAt) > maxAge {
-		return "", ErrTokenExpired
-	}
-
-	_, err = s.pool.Exec(ctx,
-		"UPDATE magic_tokens SET used = TRUE WHERE token = $1",
-		token,
-	)
-	if err != nil {
-		return "", err
-	}
-
-	return email, nil
+func (s *Store) RecordAttempt(ctx context.Context, userID, hanzi, pinyin string, score float64, passed bool) (Attempt, error) {
+	var a Attempt
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO attempts (user_id, word_hanzi, word_pinyin, score, passed)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, word_hanzi, word_pinyin, score, passed, attempted_at`,
+		userID, hanzi, pinyin, score, passed,
+	).Scan(&a.ID, &a.WordHanzi, &a.WordPinyin, &a.Score, &a.Passed, &a.AttemptedAt)
+	return a, err
 }
 
-func (s *Store) GetOrCreateUser(ctx context.Context, email string) (*User, error) {
-	var user User
-	
-	err := s.pool.QueryRow(ctx,
-		"SELECT id, email, created_at FROM users WHERE email = $1",
-		email,
-	).Scan(&user.ID, &user.Email, &user.CreatedAt)
-
-	if err == nil {
-		return &user, nil
-	}
-
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, err
-	}
-
-	err = s.pool.QueryRow(ctx,
-		"INSERT INTO users (email) VALUES ($1) RETURNING id, email, created_at",
-		email,
-	).Scan(&user.ID, &user.Email, &user.CreatedAt)
-
-	if err != nil {
-		return nil, err
-	}
-
-	return &user, nil
-}
-
-func (s *Store) GetUserByID(ctx context.Context, userID string) (*User, error) {
-	var user User
-	
-	err := s.pool.QueryRow(ctx,
-		"SELECT id, email, created_at FROM users WHERE id = $1",
-		userID,
-	).Scan(&user.ID, &user.Email, &user.CreatedAt)
-
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-
-	return &user, nil
-}
-
-func (s *Store) RecordAttempt(ctx context.Context, userID, wordHanzi, wordPinyin string, score float64, passed bool) (*Attempt, error) {
-	var attempt Attempt
-	
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO attempts (user_id, word_hanzi, word_pinyin, score, passed)
-		 VALUES ($1, $2, $3, $4, $5)
-		 RETURNING id, user_id, word_hanzi, word_pinyin, score, passed, attempted_at`,
-		userID, wordHanzi, wordPinyin, score, passed,
-	).Scan(&attempt.ID, &attempt.UserID, &attempt.WordHanzi, &attempt.WordPinyin,
-		&attempt.Score, &attempt.Passed, &attempt.AttemptedAt)
-
-	if err != nil {
-		return nil, err
-	}
-
-	return &attempt, nil
-}
-
-func (s *Store) GetUserHistory(ctx context.Context, userID string, limit int) ([]Attempt, error) {
-	rows, err := s.pool.Query(ctx,
-		`SELECT id, user_id, word_hanzi, word_pinyin, score, passed, attempted_at
-		 FROM attempts
-		 WHERE user_id = $1
-		 ORDER BY attempted_at DESC
-		 LIMIT $2`,
-		userID, limit,
-	)
+func (s *Store) ListAttempts(ctx context.Context, userID string, limit int) ([]Attempt, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, word_hanzi, word_pinyin, score, passed, attempted_at
+		FROM attempts WHERE user_id = $1
+		ORDER BY attempted_at DESC LIMIT $2`, userID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var attempts []Attempt
+	attempts := []Attempt{}
 	for rows.Next() {
 		var a Attempt
-		err := rows.Scan(&a.ID, &a.UserID, &a.WordHanzi, &a.WordPinyin,
-			&a.Score, &a.Passed, &a.AttemptedAt)
-		if err != nil {
+		if err := rows.Scan(&a.ID, &a.WordHanzi, &a.WordPinyin, &a.Score, &a.Passed, &a.AttemptedAt); err != nil {
 			return nil, err
 		}
 		attempts = append(attempts, a)
 	}
+	return attempts, rows.Err()
+}
 
-	if err := rows.Err(); err != nil {
-		return nil, err
+// DeleteExpired removes magic tokens older than magicTTL and expired sessions.
+func (s *Store) DeleteExpired(ctx context.Context, magicTTL time.Duration) error {
+	if _, err := s.pool.Exec(ctx,
+		`DELETE FROM magic_tokens WHERE created_at <= now() - make_interval(secs => $1)`, magicTTL.Seconds()); err != nil {
+		return err
 	}
-
-	return attempts, nil
+	_, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE expires_at <= now()`)
+	return err
 }

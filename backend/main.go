@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/oneword/backend/internal/api"
+	"github.com/oneword/backend/internal/auth"
 	"github.com/oneword/backend/internal/email"
 	"github.com/oneword/backend/internal/storage"
 )
@@ -23,110 +26,101 @@ func main() {
 }
 
 func run() error {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	dbURL := getEnv("DATABASE_URL", "postgres://oneword:oneword_dev@localhost:5432/oneword?sslmode=disable")
-	jwtSecret := getEnv("JWT_SECRET", "dev-secret-change-in-production")
-	port := getEnv("PORT", "8080")
+	dbURL, err := required("DATABASE_URL")
+	if err != nil {
+		return err
+	}
+	linkBase, err := requiredURL("LINK_BASE_URL")
+	if err != nil {
+		return err
+	}
+	sender, err := newSender(os.Getenv("EMAIL_MODE"))
+	if err != nil {
+		return err
+	}
 
-	log.Println("Connecting to database...")
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
-		return fmt.Errorf("failed to connect to database: %w", err)
+		return fmt.Errorf("connect to database: %w", err)
 	}
 	defer pool.Close()
-
-	if err := pool.Ping(ctx); err != nil {
-		return fmt.Errorf("failed to ping database: %w", err)
+	if err := storage.Migrate(ctx, pool); err != nil {
+		return fmt.Errorf("migrate: %w", err)
 	}
-
-	log.Println("Running migrations...")
-	if err := runMigrations(ctx, pool); err != nil {
-		return fmt.Errorf("failed to run migrations: %w", err)
-	}
-
 	store := storage.New(pool)
-	emailSender := email.NewDevSender()
-	
-	server := api.NewServer(store, emailSender, jwtSecret)
-	
-	mux := http.NewServeMux()
-	server.RegisterRoutes(mux)
+	go cleanupLoop(ctx, store)
 
-	httpServer := &http.Server{
-		Addr:         ":" + port,
-		Handler:      mux,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+	srv := &http.Server{
+		Addr:              ":" + envOr("PORT", "8080"),
+		Handler:           api.NewServer(store, sender, linkBase).Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
 	}
-
-	errChan := make(chan error, 1)
-	go func() {
-		log.Printf("Server listening on :%s", port)
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			errChan <- err
-		}
-	}()
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	log.Printf("listening on %s", srv.Addr)
 
 	select {
-	case err := <-errChan:
+	case err := <-errc:
 		return err
-	case <-sigChan:
-		log.Println("Shutting down gracefully...")
-		shutdownCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return httpServer.Shutdown(shutdownCtx)
+		return srv.Shutdown(shutdownCtx)
 	}
 }
 
-func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
-	migration := `
--- Users table
-CREATE TABLE IF NOT EXISTS users (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    email TEXT NOT NULL UNIQUE,
-    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
-
--- Magic link tokens (single-use, short-lived)
-CREATE TABLE IF NOT EXISTS magic_tokens (
-    token TEXT PRIMARY KEY,
-    email TEXT NOT NULL,
-    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-    used BOOLEAN NOT NULL DEFAULT FALSE
-);
-
-CREATE INDEX IF NOT EXISTS idx_magic_tokens_email ON magic_tokens(email);
-CREATE INDEX IF NOT EXISTS idx_magic_tokens_created_at ON magic_tokens(created_at);
-
--- Attempt history
-CREATE TABLE IF NOT EXISTS attempts (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    word_hanzi TEXT NOT NULL,
-    word_pinyin TEXT NOT NULL,
-    score REAL NOT NULL,
-    passed BOOLEAN NOT NULL,
-    attempted_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS idx_attempts_user_id ON attempts(user_id);
-CREATE INDEX IF NOT EXISTS idx_attempts_user_word ON attempts(user_id, word_hanzi);
-CREATE INDEX IF NOT EXISTS idx_attempts_attempted_at ON attempts(attempted_at);
-`
-
-	_, err := pool.Exec(ctx, migration)
-	return err
+func newSender(mode string) (email.Sender, error) {
+	switch mode {
+	case "dev":
+		return email.Dev{}, nil
+	default:
+		return nil, errors.New(`EMAIL_MODE must be "dev" (the only sender implemented; it logs links and is for local use)`)
+	}
 }
 
-func getEnv(key, defaultValue string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
+func cleanupLoop(ctx context.Context, store *storage.Store) {
+	t := time.NewTicker(10 * time.Minute)
+	defer t.Stop()
+	for {
+		if err := store.DeleteExpired(ctx, auth.MagicLinkTTL); err != nil && ctx.Err() == nil {
+			log.Printf("cleanup: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
 	}
-	return defaultValue
+}
+
+func required(key string) (string, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return "", fmt.Errorf("%s is required", key)
+	}
+	return v, nil
+}
+
+func requiredURL(key string) (*url.URL, error) {
+	v, err := required(key)
+	if err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Scheme == "" {
+		return nil, fmt.Errorf("%s must be an absolute URL such as https://example.com/signin or oneword://signin", key)
+	}
+	return u, nil
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
 }
