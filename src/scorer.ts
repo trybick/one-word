@@ -7,7 +7,6 @@ export interface Verdict {
 
 export interface ScoreResult {
   verdicts: Verdict[];
-  score: number;
 }
 
 export interface Scorer {
@@ -27,6 +26,6 @@ export const stubScorer: Scorer = {
       const actual = Math.random() < 0.7 ? tone : others[Math.floor(Math.random() * others.length)];
       return { expected: tone, actual };
     });
-    return { verdicts, score: verdicts.filter(isCorrect).length / verdicts.length };
+    return { verdicts };
   },
 };
