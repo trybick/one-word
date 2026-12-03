@@ -15,7 +15,7 @@ One instance. If `http://localhost:19006` already answers, stop — do not drive
 
 ```bash
 cd <repo>
-CI=1 EXPO_NO_TELEMETRY=1 npx expo start --web --port 19006 --non-interactive
+CI=1 EXPO_NO_TELEMETRY=1 npx expo start --web --port 19006
 ```
 
 Save the PID. Ready when the log shows `Waiting on http://localhost:19006` **and** Doctor exits 0. First paint still compiles the bundle; Drive waits on `word-pinyin`.
@@ -39,13 +39,17 @@ Chromium must be launched with a fake mic. Without these flags, `getUserMedia` f
 --use-fake-device-for-media-stream
 ```
 
-Install Chromium if needed: `npx playwright install chromium`.
-
-Copy the script below to `/tmp/verify-one-word.spec.ts` and run it. Do not add a spec to the repo.
+Copy the script below into a throwaway directory, install `@playwright/test` there, and run it. Do not add a spec to the repo.
 
 ```bash
+run=$(mktemp -d)
+# paste the script into "$run/verify-one-word.spec.ts"
+cd "$run"
+npm init -y >/dev/null
+npm install @playwright/test@1.57.0 >/dev/null
+npx playwright install chromium
 VERIFY_ARTIFACTS=/opt/cursor/artifacts/verify-one-word-$(date +%s) \
-npx --yes playwright@1.57.0 test /tmp/verify-one-word.spec.ts --output /tmp/verify-one-word-playwright
+  npx playwright test verify-one-word.spec.ts --output /tmp/verify-one-word-playwright
 ```
 
 ```ts
@@ -67,6 +71,7 @@ test.use({
 });
 
 test('word, record, score, retry, pass, history, settings', async ({ page }) => {
+  test.setTimeout(120_000);
   fs.mkdirSync(ARTIFACTS, { recursive: true });
   const shot = (name: string) => page.screenshot({ path: path.join(ARTIFACTS, name), fullPage: true });
 
@@ -106,6 +111,7 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
     await expect(play).toBeVisible();
     await expect(page.getByText(/^syllable /)).toHaveCount(syllableCount);
     await expect(paths).toHaveCount(syllableCount * 2);
+    if (i === 1) await play.click();
 
     if (await passed.isVisible()) {
       await expect(tryAgain).toHaveCount(0);
@@ -128,8 +134,6 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
       `need both a fail+retry and a pass within ${MAX_ATTEMPTS} attempts (fail=${sawFail} pass=${sawPass})`,
     );
   }
-
-  await play.click();
 
   await page.getByTestId('history-button').click();
   await expect(page.getByTestId('back-button')).toBeVisible();
