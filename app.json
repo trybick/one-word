@@ -1,0 +1,37 @@
+{
+  "expo": {
+    "name": "One Word",
+    "slug": "one-word",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "splash": {
+      "image": "./assets/splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#E8DCC8"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.oneword.app"
+    },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#E8DCC8"
+      },
+      "package": "com.oneword.app"
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      [
+        "expo-av",
+        {
+          "microphonePermission": "Allow One Word to record your pronunciation."
+        }
+      ]
+    ]
+  }
+}

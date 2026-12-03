@@ -1,0 +1,47 @@
+[
+  {
+    "hanzi": "你好",
+    "pinyin": "ni3 hao3",
+    "syllables": [
+      { "pinyin": "nǐ", "tone": "35" },
+      { "pinyin": "hǎo", "tone": "214" }
+    ],
+    "translation": "hello"
+  },
+  {
+    "hanzi": "谢谢",
+    "pinyin": "xie4 xie5",
+    "syllables": [
+      { "pinyin": "xiè", "tone": "51" },
+      { "pinyin": "xie", "tone": "5" }
+    ],
+    "translation": "thank you"
+  },
+  {
+    "hanzi": "老师",
+    "pinyin": "lao3 shi1",
+    "syllables": [
+      { "pinyin": "lǎo", "tone": "35" },
+      { "pinyin": "shī", "tone": "55" }
+    ],
+    "translation": "teacher"
+  },
+  {
+    "hanzi": "学生",
+    "pinyin": "xue2 sheng5",
+    "syllables": [
+      { "pinyin": "xué", "tone": "35" },
+      { "pinyin": "sheng", "tone": "5" }
+    ],
+    "translation": "student"
+  },
+  {
+    "hanzi": "朋友",
+    "pinyin": "peng2 you3",
+    "syllables": [
+      { "pinyin": "péng", "tone": "35" },
+      { "pinyin": "yǒu", "tone": "214" }
+    ],
+    "translation": "friend"
+  }
+]
