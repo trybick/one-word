@@ -1,18 +1,38 @@
 import { StatusBar } from 'expo-status-bar';
-import { useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState, BackHandler, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import PlaceholderScreen from './src/PlaceholderScreen';
 import TodayScreen from './src/TodayScreen';
 import { colors } from './src/theme';
-import { useWordOfDay } from './src/wordOfDay';
+import { getWordOfDay } from './src/wordOfDay';
 
 type Screen = 'today' | 'history' | 'settings';
 
 export default function App() {
-  const word = useWordOfDay();
+  const [word, setWord] = useState(getWordOfDay);
   const [screen, setScreen] = useState<Screen>('today');
+  const idleRef = useRef(true);
+  const onIdleChange = useCallback((idle: boolean) => {
+    idleRef.current = idle;
+  }, []);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && idleRef.current) setWord(getWordOfDay());
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    if (screen === 'today') return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      setScreen('today');
+      return true;
+    });
+    return () => sub.remove();
+  }, [screen]);
 
   return (
     <SafeAreaProvider>
@@ -20,8 +40,8 @@ export default function App() {
       <View style={styles.root}>
         <View style={[styles.root, screen !== 'today' && styles.hidden]}>
           <TodayScreen
-            key={word.hanzi}
             word={word}
+            onIdleChange={onIdleChange}
             onOpenHistory={() => setScreen('history')}
             onOpenSettings={() => setScreen('settings')}
           />

@@ -1,4 +1,4 @@
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import {
   RecordingPresets,
   requestRecordingPermissionsAsync,
@@ -7,12 +7,13 @@ import {
   useAudioPlayerStatus,
   useAudioRecorder,
 } from 'expo-audio';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import ToneContour from './components/ToneContour';
 import { IconButton, TopBar } from './components/TopBar';
+import { describeMicFailure, messageForMicError } from './mic';
 import { isCorrect, isPass, ScoreResult, stubScorer as scorer } from './scorer';
 import { colors } from './theme';
 import { TONE_CONTOUR, Tone, Word } from './words';
@@ -21,39 +22,52 @@ type Phase = 'idle' | 'recording' | 'scoring' | 'done';
 
 interface Props {
   word: Word;
+  onIdleChange: (idle: boolean) => void;
   onOpenHistory: () => void;
   onOpenSettings: () => void;
 }
 
 const toneName = (tone: Tone) => (tone === 5 ? 'the neutral tone' : `tone ${tone}`);
 
-export default function TodayScreen({ word, onOpenHistory, onOpenSettings }: Props) {
+export default function TodayScreen({ word, onIdleChange, onOpenHistory, onOpenSettings }: Props) {
   const insets = useSafeAreaInsets();
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const busy = useRef(false);
   const [phase, setPhase] = useState<Phase>('idle');
   const [uri, setUri] = useState<string | null>(null);
   const [result, setResult] = useState<ScoreResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [activeWord, setActiveWord] = useState(word);
   const player = useAudioPlayer(uri);
   const { playing } = useAudioPlayerStatus(player);
 
-  const pinyin = word.syllables.map((s) => s.pinyin).join(' ');
-  const spoken = word.syllables.map((s) => s.spoken).join(' ');
-  const passed = result !== null && isPass(result);
-
-  const reset = () => {
+  if (word !== activeWord) {
+    setActiveWord(word);
     setError(null);
     setResult(null);
     setUri(null);
     setPhase('idle');
-  };
+  }
+
+  const pinyin = word.syllables.map((s) => s.pinyin).join('');
+  const spoken = word.syllables.map((s) => s.spoken).join('');
+  const passed = result !== null && isPass(result);
+
+  useEffect(() => {
+    onIdleChange(phase !== 'recording' && phase !== 'scoring');
+  }, [phase, onIdleChange]);
 
   const startRecording = async () => {
-    reset();
+    if (busy.current) return;
+    busy.current = true;
+    setError(null);
+    setResult(null);
+    setUri(null);
     try {
       const { granted } = await requestRecordingPermissionsAsync();
       if (!granted) {
-        setError('Microphone access is off. Allow it in your browser or device settings to record.');
+        setError(await describeMicFailure());
+        setPhase('idle');
         return;
       }
       await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
@@ -61,11 +75,16 @@ export default function TodayScreen({ word, onOpenHistory, onOpenSettings }: Pro
       recorder.record();
       setPhase('recording');
     } catch (e) {
-      setError(`Could not start recording: ${e instanceof Error ? e.message : String(e)}`);
+      setError(messageForMicError(e));
+      setPhase('idle');
+    } finally {
+      busy.current = false;
     }
   };
 
   const stopRecording = async () => {
+    if (busy.current) return;
+    busy.current = true;
     setPhase('scoring');
     try {
       await recorder.stop();
@@ -76,12 +95,21 @@ export default function TodayScreen({ word, onOpenHistory, onOpenSettings }: Pro
     } catch (e) {
       setError(`Could not score the recording: ${e instanceof Error ? e.message : String(e)}`);
       setPhase('idle');
+    } finally {
+      busy.current = false;
     }
   };
 
   const playBack = () => {
     player.seekTo(0);
     player.play();
+  };
+
+  const retry = () => {
+    setError(null);
+    setResult(null);
+    setUri(null);
+    setPhase('idle');
   };
 
   return (
@@ -98,22 +126,23 @@ export default function TodayScreen({ word, onOpenHistory, onOpenSettings }: Pro
         <View style={styles.hanziRow}>
           <Text style={styles.hanzi}>{word.hanzi}</Text>
           <View style={styles.seal}>
-            <Text style={styles.sealText}>{'每日\n一字'}</Text>
+            <Text style={styles.sealText}>{'每日\n一词'}</Text>
           </View>
         </View>
         <Text style={styles.translation}>{word.translation}</Text>
         {spoken !== pinyin && <Text style={styles.spokenAs}>spoken as {spoken}</Text>}
 
         <View style={styles.contours}>
-          {word.syllables.map((s, i) => (
-            <View key={i} style={styles.contourItem}>
-              <ToneContour
-                contour={s.contour}
-                userContour={result ? TONE_CONTOUR[result.verdicts[i].actual] : undefined}
-              />
-              <Text style={styles.syllableLabel}>{s.spoken}</Text>
-            </View>
-          ))}
+          {word.syllables.map((s, i) => {
+            const verdict = result?.verdicts[i];
+            const overlay = verdict && !isCorrect(verdict) ? TONE_CONTOUR[verdict.actual] : undefined;
+            return (
+              <View key={i} style={styles.contourItem}>
+                <ToneContour contour={s.contour} userContour={overlay} />
+                <Text style={styles.syllableLabel}>{s.spoken}</Text>
+              </View>
+            );
+          })}
         </View>
 
         <Pressable
@@ -162,7 +191,7 @@ export default function TodayScreen({ word, onOpenHistory, onOpenSettings }: Pro
                   <Text style={styles.passedText}>Passed</Text>
                 </View>
               ) : (
-                <Pressable testID="try-again-button" onPress={reset} style={styles.tryAgain}>
+                <Pressable testID="try-again-button" onPress={retry} style={styles.tryAgain}>
                   <Text style={styles.tryAgainText}>Try again</Text>
                 </Pressable>
               )}

@@ -14,11 +14,9 @@ export interface Scorer {
   score(audioUri: string, word: Word): Promise<ScoreResult>;
 }
 
-const PASS_SCORE = 0.8;
-
 export const isCorrect = (v: Verdict) => v.expected === v.actual;
 
-export const isPass = (r: ScoreResult) => r.verdicts.every(isCorrect) && r.score >= PASS_SCORE;
+export const isPass = (r: ScoreResult) => r.verdicts.every(isCorrect);
 
 const TONES: Tone[] = [1, 2, 3, 4, 5];
 
