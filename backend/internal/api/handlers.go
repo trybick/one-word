@@ -47,12 +47,18 @@ func (s *Server) handleRequestLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.ips.allow(clientIP(r), auth.LinkRequestInterval) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(auth.LinkRequestInterval.Seconds())))
+		writeError(w, http.StatusTooManyRequests, "a link was requested recently, try again shortly")
+		return
+	}
+
 	token, hash, err := auth.NewToken()
 	if err != nil {
 		serverError(w, "generate token", err)
 		return
 	}
-	issued, err := s.store.IssueMagicToken(r.Context(), hash, addr, auth.LinkRequestInterval)
+	issued, err := s.store.IssueMagicToken(r.Context(), hash, addr, auth.Mailbox(addr), auth.LinkRequestInterval)
 	if err != nil {
 		serverError(w, "issue magic token", err)
 		return
@@ -126,7 +132,7 @@ func (s *Server) handleRecordAttempt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "word_hanzi and word_pinyin must be 1-64 characters")
 		return
 	}
-	// Written so that NaN fails the check too.
+	// JSON has no NaN; 1e400 unmarshals to +Inf, which fails the upper bound.
 	if req.Score == nil || !(*req.Score >= 0 && *req.Score <= 1) {
 		writeError(w, http.StatusBadRequest, "score is required and must be a number from 0 to 1")
 		return

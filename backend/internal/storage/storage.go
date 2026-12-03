@@ -35,29 +35,47 @@ func New(pool *pgxpool.Pool) *Store {
 }
 
 // IssueMagicToken stores the token hash unless a token was already issued for
-// this email within minInterval. It reports whether a token was stored.
-func (s *Store) IssueMagicToken(ctx context.Context, hash []byte, email string, minInterval time.Duration) (bool, error) {
+// this mailbox (email with any +tag stripped) within minInterval. Unused
+// tokens for the exact address are marked used so only the latest link works.
+func (s *Store) IssueMagicToken(ctx context.Context, hash []byte, email, mailbox string, minInterval time.Duration) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
 
-	// Serializes concurrent requests for the same email so the check below is exact.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1::text))`, email); err != nil {
+	// Serializes concurrent requests for the same mailbox so the check below is exact.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1::text))`, mailbox); err != nil {
 		return false, err
 	}
-	tag, err := tx.Exec(ctx, `
-		INSERT INTO magic_tokens (token_hash, email)
-		SELECT $1::bytea, $2::text
-		WHERE NOT EXISTS (
+	var recent bool
+	err = tx.QueryRow(ctx, `
+		SELECT EXISTS (
 			SELECT 1 FROM magic_tokens
-			WHERE email = $2::text AND created_at > now() - make_interval(secs => $3::float8)
-		)`, hash, email, minInterval.Seconds())
+			WHERE created_at > now() - make_interval(secs => $1)
+			  AND (
+				email = $2 OR email = $3
+				OR (
+					split_part(email, '@', 2) = split_part($2, '@', 2)
+					AND split_part(email, '@', 1) LIKE split_part($2, '@', 1) || '+%'
+				)
+			  )
+		)`, minInterval.Seconds(), mailbox, email).Scan(&recent)
 	if err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() == 1, tx.Commit(ctx)
+	if recent {
+		return false, nil
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE magic_tokens SET used_at = now() WHERE email = $1 AND used_at IS NULL`, email); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO magic_tokens (token_hash, email) VALUES ($1, $2)`, hash, email); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
 }
 
 // Login redeems a magic token and creates the user's session in one transaction.

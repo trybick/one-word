@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -32,16 +34,35 @@ func (c *capturedMail) SendMagicLink(to, link string) error {
 	return nil
 }
 
-func (c *capturedMail) token(t *testing.T, to string) string {
+func (c *capturedMail) link(t *testing.T, to string) string {
 	t.Helper()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	u, err := url.Parse(c.links[to])
+	if c.links[to] == "" {
+		t.Fatalf("no link sent to %q", to)
+	}
+	return c.links[to]
+}
+
+func (c *capturedMail) token(t *testing.T, to string) string {
+	t.Helper()
+	link := c.link(t, to)
+	u, err := url.Parse(link)
 	if err != nil || u.Query().Get("token") == "" {
-		t.Fatalf("no link sent to %q (got %q)", to, c.links[to])
+		t.Fatalf("no token in link %q", link)
 	}
 	return u.Query().Get("token")
 }
+
+func TestMain(m *testing.M) {
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		fmt.Fprintln(os.Stderr, "TEST_DATABASE_URL is required (Postgres). Refusing to skip the API suite silently.")
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
+const raceTries = 20
 
 type env struct {
 	t     *testing.T
@@ -55,14 +76,14 @@ func newEnv(t *testing.T) *env {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set")
+		t.Fatal("TEST_DATABASE_URL is required")
 	}
 	ctx := context.Background()
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.MaxConns = 50 // enough that concurrent requests really overlap in the database
+	cfg.MaxConns = 25 // enough that concurrent requests overlap; low enough to loop race tests
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -84,6 +105,16 @@ func newEnv(t *testing.T) *env {
 
 func (e *env) do(method, path, bearer string, body any) (int, map[string]any) {
 	e.t.Helper()
+	return e.exchange(method, path, bearer, "Bearer ", "", body)
+}
+
+func (e *env) doIP(method, path, ip string, body any) (int, map[string]any) {
+	e.t.Helper()
+	return e.exchange(method, path, "", "", ip, body)
+}
+
+func (e *env) exchange(method, path, bearer, scheme, ip string, body any) (int, map[string]any) {
+	e.t.Helper()
 	var rdr io.Reader = http.NoBody
 	switch b := body.(type) {
 	case nil:
@@ -93,9 +124,22 @@ func (e *env) do(method, path, bearer string, body any) (int, map[string]any) {
 		raw, _ := json.Marshal(b)
 		rdr = bytes.NewReader(raw)
 	}
-	req, _ := http.NewRequest(method, e.srv.URL+path, rdr)
+	req, err := http.NewRequest(method, e.srv.URL+path, rdr)
+	if err != nil {
+		e.t.Fatal(err)
+	}
 	if bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Authorization", scheme+bearer)
+	}
+	if ip != "" {
+		req.RemoteAddr = net.JoinHostPort(ip, "1")
+		rec := httptest.NewRecorder()
+		e.srv.Config.Handler.ServeHTTP(rec, req)
+		resp := rec.Result()
+		defer resp.Body.Close()
+		out := map[string]any{}
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -160,6 +204,10 @@ func TestHappyPath(t *testing.T) {
 	if status, _ := e.do("POST", "/auth/request-link", "", map[string]string{"email": "alice@example.com"}); status != 200 {
 		t.Fatalf("request-link: %d", status)
 	}
+	link := e.mail.link(t, "alice@example.com")
+	if !strings.HasPrefix(link, "https://app.test/signin?") {
+		t.Fatalf("link %q should start with LINK_BASE_URL", link)
+	}
 	magic := e.mail.token(t, "alice@example.com")
 	status, body := e.do("POST", "/auth/verify", "", map[string]string{"token": magic})
 	if status != 200 {
@@ -203,58 +251,66 @@ func TestHappyPath(t *testing.T) {
 
 func TestMagicLinkIsSingleUseUnderConcurrency(t *testing.T) {
 	for _, existingUser := range []bool{false, true} {
-		e := newEnv(t)
-		if existingUser {
-			e.login("dave@example.com")
-		}
-		token := e.insertToken("dave@example.com")
-		before := e.count(`SELECT count(*) FROM sessions`)
+		for try := 0; try < raceTries; try++ {
+			t.Run(fmt.Sprintf("existing=%v/%d", existingUser, try), func(t *testing.T) {
+				e := newEnv(t)
+				if existingUser {
+					e.login("dave@example.com")
+				}
+				token := e.insertToken("dave@example.com")
+				before := e.count(`SELECT count(*) FROM sessions`)
 
-		var mu sync.Mutex
-		var ok, rejected int
-		parallel(20, func(int) {
-			status, _ := e.do("POST", "/auth/verify", "", map[string]string{"token": token})
-			mu.Lock()
-			defer mu.Unlock()
-			switch status {
-			case 200:
-				ok++
-			case 400:
-				rejected++
-			}
-		})
-		if ok != 1 || rejected != 19 {
-			t.Errorf("existingUser=%v: %d succeeded, %d rejected; want 1 and 19", existingUser, ok, rejected)
-		}
-		if n := e.count(`SELECT count(*) FROM sessions`) - before; n != 1 {
-			t.Errorf("existingUser=%v: %d sessions issued, want 1", existingUser, n)
+				var mu sync.Mutex
+				var ok, rejected int
+				parallel(20, func(int) {
+					status, _ := e.do("POST", "/auth/verify", "", map[string]string{"token": token})
+					mu.Lock()
+					defer mu.Unlock()
+					switch status {
+					case 200:
+						ok++
+					case 400:
+						rejected++
+					}
+				})
+				if ok != 1 || rejected != 19 {
+					t.Fatalf("%d succeeded, %d rejected; want 1 and 19", ok, rejected)
+				}
+				if n := e.count(`SELECT count(*) FROM sessions`) - before; n != 1 {
+					t.Fatalf("%d sessions issued, want 1", n)
+				}
+			})
 		}
 	}
 }
 
 func TestConcurrentFirstLoginCreatesOneUser(t *testing.T) {
-	e := newEnv(t)
-	tokens := make([]string, 10)
-	for i := range tokens {
-		tokens[i] = e.insertToken("erin@example.com")
-	}
+	for try := 0; try < raceTries; try++ {
+		t.Run(fmt.Sprintf("%d", try), func(t *testing.T) {
+			e := newEnv(t)
+			tokens := make([]string, 20)
+			for i := range tokens {
+				tokens[i] = e.insertToken("erin@example.com")
+			}
 
-	ids := make([]any, len(tokens))
-	statuses := make([]int, len(tokens))
-	parallel(len(tokens), func(i int) {
-		var body map[string]any
-		statuses[i], body = e.do("POST", "/auth/verify", "", map[string]string{"token": tokens[i]})
-		if u, ok := body["user"].(map[string]any); ok {
-			ids[i] = u["id"]
-		}
-	})
-	for i := range tokens {
-		if statuses[i] != 200 || ids[i] != ids[0] {
-			t.Errorf("login %d: status %d, user %v (want 200 and %v)", i, statuses[i], ids[i], ids[0])
-		}
-	}
-	if n := e.count(`SELECT count(*) FROM users`); n != 1 {
-		t.Errorf("%d users created, want 1", n)
+			ids := make([]any, len(tokens))
+			statuses := make([]int, len(tokens))
+			parallel(len(tokens), func(i int) {
+				var body map[string]any
+				statuses[i], body = e.do("POST", "/auth/verify", "", map[string]string{"token": tokens[i]})
+				if u, ok := body["user"].(map[string]any); ok {
+					ids[i] = u["id"]
+				}
+			})
+			for i := range tokens {
+				if statuses[i] != 200 || ids[i] != ids[0] {
+					t.Fatalf("login %d: status %d, user %v (want 200 and %v)", i, statuses[i], ids[i], ids[0])
+				}
+			}
+			if n := e.count(`SELECT count(*) FROM users`); n != 1 {
+				t.Fatalf("%d users created, want 1", n)
+			}
+		})
 	}
 }
 
@@ -312,8 +368,38 @@ func TestEmailIsNormalizedAndValidated(t *testing.T) {
 }
 
 func TestLinkRequestsAreRateLimitedPerEmail(t *testing.T) {
-	e := newEnv(t)
+	for try := 0; try < raceTries; try++ {
+		t.Run(fmt.Sprintf("store/%d", try), func(t *testing.T) {
+			e := newEnv(t)
+			var mu sync.Mutex
+			var issued int
+			parallel(80, func(i int) {
+				_, hash, err := auth.NewToken()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				ok, err := e.store.IssueMagicToken(context.Background(), hash, "gina@example.com", "gina@example.com", time.Minute)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if ok {
+					mu.Lock()
+					issued++
+					mu.Unlock()
+				}
+			})
+			if issued != 1 {
+				t.Fatalf("issued %d, want 1", issued)
+			}
+			if n := e.count(`SELECT count(*) FROM magic_tokens WHERE email = 'gina@example.com'`); n != 1 {
+				t.Fatalf("%d tokens stored, want 1", n)
+			}
+		})
+	}
 
+	e := newEnv(t)
 	var mu sync.Mutex
 	statuses := map[int]int{}
 	parallel(50, func(int) {
@@ -323,13 +409,10 @@ func TestLinkRequestsAreRateLimitedPerEmail(t *testing.T) {
 		mu.Unlock()
 	})
 	if statuses[200] != 1 || statuses[429] != 49 {
-		t.Errorf("statuses %v, want one 200 and forty-nine 429", statuses)
+		t.Errorf("HTTP statuses %v, want one 200 and forty-nine 429", statuses)
 	}
-	if n := e.count(`SELECT count(*) FROM magic_tokens WHERE email = 'gina@example.com'`); n != 1 {
-		t.Errorf("%d tokens stored, want 1", n)
-	}
-	if status, _ := e.do("POST", "/auth/request-link", "", map[string]string{"email": "hal@example.com"}); status != 200 {
-		t.Errorf("another address should not be limited, got %d", status)
+	if status, _ := e.do("POST", "/auth/request-link", "", map[string]string{"email": "hal@example.com"}); status != 429 {
+		t.Errorf("same IP, other mailbox: %d, want 429", status)
 	}
 }
 
@@ -345,10 +428,13 @@ func TestBadScoresAreRejectedAndNeverCorruptHistory(t *testing.T) {
 		return map[string]any{"word_hanzi": "谢谢", "word_pinyin": "xiè xie", "score": score, "passed": false}
 	}
 
-	for _, bad := range []any{1e39, -0.1, 1.0001, 100, "NaN", nil} {
+	for _, bad := range []any{1e39, -0.1, 1.0001, 100, nil} {
 		if status := post(attempt(bad)); status != 400 {
 			t.Errorf("score %v: status %d, want 400", bad, status)
 		}
+	}
+	if status := post(`{"word_hanzi":"谢","word_pinyin":"xie","score":"NaN","passed":false}`); status != 400 {
+		t.Errorf("score \"NaN\" (invalid JSON number): status %d, want 400", status)
 	}
 	for _, good := range []float64{0, 1} {
 		if status := post(attempt(good)); status != 201 {
@@ -452,5 +538,73 @@ func TestExpiredRowsAreDeleted(t *testing.T) {
 	}
 	if n := e.count(`SELECT count(*) FROM magic_tokens`); n != 2 {
 		t.Errorf("%d magic tokens left, want the 2 recent ones", n)
+	}
+}
+
+func TestPlusTagAndPerIPLimits(t *testing.T) {
+	e := newEnv(t)
+	body := func(email string) map[string]string { return map[string]string{"email": email} }
+
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.0.0.1", body("victim+1@example.com")); status != 200 {
+		t.Fatalf("first +tag: %d", status)
+	}
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.0.0.2", body("victim+2@example.com")); status != 429 {
+		t.Fatalf("+tag from another IP still shares the mailbox: %d", status)
+	}
+
+	e = newEnv(t)
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.1.0.1", body("a@example.com")); status != 200 {
+		t.Fatalf("first address from IP: %d", status)
+	}
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.1.0.1", body("b@example.com")); status != 429 {
+		t.Fatalf("second address from same IP: %d, want 429", status)
+	}
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.1.0.2", body("b@example.com")); status != 200 {
+		t.Fatalf("same mailbox from a new IP: %d", status)
+	}
+}
+
+func TestNewLinkInvalidatesOld(t *testing.T) {
+	e := newEnv(t)
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.2.0.1", map[string]string{"email": "zoe@example.com"}); status != 200 {
+		t.Fatalf("first link: %d", status)
+	}
+	old := e.mail.token(t, "zoe@example.com")
+	if _, err := e.pool.Exec(context.Background(), `UPDATE magic_tokens SET created_at = now() - interval '61 seconds'`); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.2.0.2", map[string]string{"email": "zoe@example.com"}); status != 200 {
+		t.Fatalf("second link: %d", status)
+	}
+	fresh := e.mail.token(t, "zoe@example.com")
+	if old == fresh {
+		t.Fatal("expected a new token")
+	}
+	if status, _ := e.do("POST", "/auth/verify", "", map[string]string{"token": old}); status != 400 {
+		t.Fatalf("old link: %d, want 400", status)
+	}
+	if status, _ := e.do("POST", "/auth/verify", "", map[string]string{"token": fresh}); status != 200 {
+		t.Fatalf("new link: %d, want 200", status)
+	}
+}
+
+func TestTrailingJSONIsRejected(t *testing.T) {
+	e := newEnv(t)
+	if status, _ := e.do("POST", "/auth/request-link", "", `{"email":"pat@example.com"} this is not json`); status != 400 {
+		t.Fatalf("trailing garbage: %d, want 400", status)
+	}
+}
+
+func TestLowercaseBearerAndJSONErrors(t *testing.T) {
+	e := newEnv(t)
+	session, _ := e.login("quinn@example.com")
+	if status, _ := e.exchange("GET", "/api/me", session, "bearer ", "", nil); status != 200 {
+		t.Fatalf("lowercase bearer: %d", status)
+	}
+	if status, body := e.do("GET", "/nope", "", nil); status != 404 || body["error"] != "not found" {
+		t.Fatalf("404: %d %v", status, body)
+	}
+	if status, body := e.do("GET", "/auth/verify", "", nil); status != 405 || body["error"] != "method not allowed" {
+		t.Fatalf("405: %d %v", status, body)
 	}
 }

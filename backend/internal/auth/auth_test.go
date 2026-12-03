@@ -50,3 +50,12 @@ func TestNormalizeEmail(t *testing.T) {
 		}
 	}
 }
+
+func TestMailbox(t *testing.T) {
+	if got := Mailbox("victim+1@example.com"); got != "victim@example.com" {
+		t.Errorf("got %q", got)
+	}
+	if got := Mailbox("victim@example.com"); got != "victim@example.com" {
+		t.Errorf("got %q", got)
+	}
+}

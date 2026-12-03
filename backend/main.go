@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,6 +20,8 @@ import (
 	"github.com/oneword/backend/internal/storage"
 )
 
+const requestTimeout = 5 * time.Second
+
 func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
@@ -29,20 +32,17 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	dbURL, err := required("DATABASE_URL")
-	if err != nil {
-		return err
-	}
-	linkBase, err := requiredURL("LINK_BASE_URL")
-	if err != nil {
-		return err
-	}
-	sender, err := newSender(os.Getenv("EMAIL_MODE"))
+	cfg, err := parseConfig(os.Getenv)
 	if err != nil {
 		return err
 	}
 
-	pool, err := pgxpool.New(ctx, dbURL)
+	poolCfg, err := pgxpool.ParseConfig(cfg.databaseURL)
+	if err != nil {
+		return fmt.Errorf("DATABASE_URL: %w", err)
+	}
+	poolCfg.ConnConfig.RuntimeParams["statement_timeout"] = "5s"
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
 	if err != nil {
 		return fmt.Errorf("connect to database: %w", err)
 	}
@@ -53,9 +53,13 @@ func run() error {
 	store := storage.New(pool)
 	go cleanupLoop(ctx, store)
 
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+
 	srv := &http.Server{
-		Addr:              ":" + envOr("PORT", "8080"),
-		Handler:           api.NewServer(store, sender, linkBase).Handler(),
+		Addr:              ":" + cfg.port,
+		Handler:           withTimeout(api.NewServer(store, cfg.sender, cfg.linkBase).Handler(), requestTimeout),
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -68,10 +72,46 @@ func run() error {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
+		stop() // second SIGTERM/SIGINT uses the default action and kills the process
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return srv.Shutdown(shutdownCtx)
+		err := srv.Shutdown(shutdownCtx)
+		cancelBase()
+		return err
 	}
+}
+
+type config struct {
+	databaseURL string
+	linkBase    *url.URL
+	sender      email.Sender
+	port        string
+}
+
+func parseConfig(getenv func(string) string) (config, error) {
+	var c config
+	c.databaseURL = getenv("DATABASE_URL")
+	if c.databaseURL == "" {
+		return c, errors.New("DATABASE_URL is required")
+	}
+	raw := getenv("LINK_BASE_URL")
+	if raw == "" {
+		return c, errors.New("LINK_BASE_URL is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		return c, errors.New("LINK_BASE_URL must be an absolute URL")
+	}
+	c.linkBase = u
+	c.sender, err = newSender(getenv("EMAIL_MODE"))
+	if err != nil {
+		return c, err
+	}
+	c.port = getenv("PORT")
+	if c.port == "" {
+		c.port = "8080"
+	}
+	return c, nil
 }
 
 func newSender(mode string) (email.Sender, error) {
@@ -81,6 +121,14 @@ func newSender(mode string) (email.Sender, error) {
 	default:
 		return nil, errors.New(`EMAIL_MODE must be "dev" (the only sender implemented; it logs links and is for local use)`)
 	}
+}
+
+func withTimeout(h http.Handler, d time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), d)
+		defer cancel()
+		h.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 func cleanupLoop(ctx context.Context, store *storage.Store) {
@@ -96,31 +144,4 @@ func cleanupLoop(ctx context.Context, store *storage.Store) {
 		case <-t.C:
 		}
 	}
-}
-
-func required(key string) (string, error) {
-	v := os.Getenv(key)
-	if v == "" {
-		return "", fmt.Errorf("%s is required", key)
-	}
-	return v, nil
-}
-
-func requiredURL(key string) (*url.URL, error) {
-	v, err := required(key)
-	if err != nil {
-		return nil, err
-	}
-	u, err := url.Parse(v)
-	if err != nil || u.Scheme == "" {
-		return nil, fmt.Errorf("%s must be an absolute URL such as https://example.com/signin or oneword://signin", key)
-	}
-	return u, nil
-}
-
-func envOr(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
 }

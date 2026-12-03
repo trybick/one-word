@@ -43,3 +43,16 @@ func NormalizeEmail(s string) (string, error) {
 	}
 	return s, nil
 }
+
+// Mailbox returns the address with any +tag removed from the local part,
+// so victim+1@example.com and victim@example.com share a rate-limit bucket.
+func Mailbox(email string) string {
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok {
+		return email
+	}
+	if i := strings.IndexByte(local, '+'); i >= 0 {
+		local = local[:i]
+	}
+	return local + "@" + domain
+}
