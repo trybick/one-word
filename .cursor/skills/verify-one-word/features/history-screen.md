@@ -1,53 +1,28 @@
-# History screen
+# History
 
-Navigate to the history placeholder screen.
+The History control opens a placeholder screen.
 
 ## Sub-features
 
-- History icon button in top-left of header (clock/time icon)
-- Navigation to dedicated History screen
-- Header shows "History" title with back button
-- Content shows "Coming soon" placeholder text
+- `history-button` in the Today top bar.
+- Placeholder copy `Nothing here yet.`
+- `back-button` returns to Today.
 
 ## How to get to it (user POV)
 
-From the main screen (today's word), tap the clock icon in the top-left corner of the header. The app navigates to a History screen showing "Coming soon".
+From Today, tap the History control (clock) in the top bar.
 
 ## Driving it with Playwright
 
-```typescript
-await page.goto('http://localhost:19006');
-await expect(page.locator('text=/Today/i')).toBeVisible({ timeout: 10000 });
+Preconditions: Today is showing (`record-button` visible).
 
-// Find and click the history button (clock/time icon)
-const historyButton = page.locator('button, div[role="button"]').filter({
-  has: page.locator('svg[data-name="Ionicons"]').filter({ hasText: /time/i }).or(
-    page.locator('[class*="time"]')
-  )
-}).first();
-
-await historyButton.click();
-
-// Verify History screen loads
-await expect(page.locator('text=/History/i')).toBeVisible();
-await expect(page.locator('text=/Coming soon/i')).toBeVisible();
-
-// Verify back button exists
-const backButton = page.locator('svg[data-name="Ionicons"]').filter({ 
-  hasText: /arrow-back/i 
-}).first();
-await expect(backButton).toBeVisible();
-
-// Navigate back
-await page.goBack();
-await expect(page.locator('text=/Today/i')).toBeVisible();
-```
-
-**Observable end state**: History screen displays with "History" header title, back button, and "Coming soon" placeholder. Navigation stack allows returning to main screen.
+- **Open.** `await page.getByTestId('history-button').click()`.
+- **Placeholder.** `await expect(page.getByTestId('back-button')).toBeVisible()`. `await expect(page.getByTestId('record-button')).toBeHidden()`. `await expect(page.getByText('Nothing here yet.')).toBeVisible()`.
+- **Back.** `await page.getByTestId('back-button').click()`. `await expect(page.getByTestId('record-button')).toBeVisible()`. `await expect(page.getByTestId('back-button')).toHaveCount(0)`.
+- **Proof.** Screenshot of History before going back.
 
 ## Gotchas
 
-- This is a placeholder screen in the MVP — no actual history functionality exists yet
-- The icon is `time-outline` from Ionicons, rendered as an SVG
-- Navigation uses React Navigation, so browser back button works (or programmatic `page.goBack()`)
-- The screen maintains the same beige/brown color scheme as the main screen
+- Do not use `page.goBack()`. The URL does not change; browser history leaves the app.
+- `getByText('History')` also matches the History button's accessible name. Use testIDs.
+- Today stays mounted and hidden (`display: none`), so `record-button` still exists in the DOM — assert `toBeHidden()`, not `toHaveCount(0)`.

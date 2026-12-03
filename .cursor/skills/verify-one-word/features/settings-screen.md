@@ -1,53 +1,28 @@
-# Settings screen
+# Settings
 
-Navigate to the settings placeholder screen.
+The Settings control opens a placeholder screen.
 
 ## Sub-features
 
-- Settings icon button in top-right of header (gear/cog icon)
-- Navigation to dedicated Settings screen
-- Header shows "Settings" title with back button
-- Content shows "Coming soon" placeholder text
+- `settings-button` in the Today top bar.
+- Placeholder copy `Nothing here yet.`
+- `back-button` returns to Today.
 
 ## How to get to it (user POV)
 
-From the main screen (today's word), tap the gear icon in the top-right corner of the header. The app navigates to a Settings screen showing "Coming soon".
+From Today, tap the Settings control (gear) in the top bar.
 
 ## Driving it with Playwright
 
-```typescript
-await page.goto('http://localhost:19006');
-await expect(page.locator('text=/Today/i')).toBeVisible({ timeout: 10000 });
+Preconditions: Today is showing (`record-button` visible).
 
-// Find and click the settings button (gear icon)
-const settingsButton = page.locator('button, div[role="button"]').filter({
-  has: page.locator('svg[data-name="Ionicons"]').filter({ hasText: /settings/i }).or(
-    page.locator('[class*="settings"]')
-  )
-}).first();
-
-await settingsButton.click();
-
-// Verify Settings screen loads
-await expect(page.locator('text=/Settings/i')).toBeVisible();
-await expect(page.locator('text=/Coming soon/i')).toBeVisible();
-
-// Verify back button exists
-const backButton = page.locator('svg[data-name="Ionicons"]').filter({ 
-  hasText: /arrow-back/i 
-}).first();
-await expect(backButton).toBeVisible();
-
-// Navigate back
-await page.goBack();
-await expect(page.locator('text=/Today/i')).toBeVisible();
-```
-
-**Observable end state**: Settings screen displays with "Settings" header title, back button, and "Coming soon" placeholder. Navigation stack allows returning to main screen.
+- **Open.** `await page.getByTestId('settings-button').click()`.
+- **Placeholder.** `await expect(page.getByTestId('back-button')).toBeVisible()`. `await expect(page.getByTestId('record-button')).toBeHidden()`. `await expect(page.getByText('Nothing here yet.')).toBeVisible()`.
+- **Back.** `await page.getByTestId('back-button').click()`. `await expect(page.getByTestId('record-button')).toBeVisible()`. `await expect(page.getByTestId('back-button')).toHaveCount(0)`.
+- **Proof.** Screenshot of Settings before going back.
 
 ## Gotchas
 
-- This is a placeholder screen in the MVP — no actual settings functionality exists yet
-- The icon is `settings-outline` from Ionicons, rendered as an SVG
-- Navigation uses React Navigation, so browser back button works (or programmatic `page.goBack()`)
-- The screen maintains the same beige/brown color scheme as the main screen
+- Do not use `page.goBack()`. The URL does not change; browser history leaves the app.
+- `getByText('Settings')` also matches the Settings button's accessible name. Use testIDs.
+- Today stays mounted and hidden (`display: none`), so `record-button` still exists in the DOM — assert `toBeHidden()`, not `toHaveCount(0)`.

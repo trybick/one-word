@@ -1,147 +1,186 @@
 ---
 name: verify-one-word
-description: "Verify the one-word Mandarin pronunciation practice app: launch the Expo web build, exercise pronunciation recording/scoring/retry flow, navigate to History and Settings screens. Use when proving UI changes or the full user journey work."
+description: "Verify the one-word Mandarin pronunciation practice app: launch the Expo web build, record with a fake mic, score, retry, pass, and open History and Settings. Use when proving UI changes or the full user journey work."
 ---
 
 # Verify one-word
 
-Drive the one-word Mandarin pronunciation practice Expo app end-to-end via Playwright on the web build. Verifies the full pronunciation practice flow: viewing today's word, recording audio (stubbed), scoring, per-syllable feedback with tone contours, retry flow, pass state, and navigation to History/Settings screens.
+Drive the Expo web app with Playwright the way a user does: today's word, record, stub score, per-syllable result with contour overlay, retry, pass, then History and Settings from the top bar.
+
+This file is the only harness. There is no spec in the repo.
 
 ## Launch
 
-Start the Expo web development server and wait for it to become ready:
+One instance. If `http://localhost:19006` already answers, stop — do not drive a server you did not start.
 
 ```bash
-cd /agent/repos/one-word
-npx expo start --web --port 19006
+cd <repo>
+CI=1 EXPO_NO_TELEMETRY=1 npx expo start --web --port 19006 --non-interactive
 ```
 
-Ready when the terminal shows "Metro waiting on exp://..." or "Logs for your project will appear below". The web build serves on `http://localhost:19006`. Expo may auto-open a browser tab; ignore it. The server runs until killed.
+Save the PID. Ready when the log shows `Waiting on http://localhost:19006` **and** Doctor exits 0. First paint still compiles the bundle; Drive waits on `word-pinyin`.
 
-Teardown: Kill the process you started (save its PID after launch). Do not kill by name.
+Teardown: kill that PID. Do not kill by process name.
 
 ## Doctor
 
-Check that the web server is responding and serving the app:
-
 ```bash
-curl -f -s http://localhost:19006 | grep -q "one-word"
+curl -fsS http://localhost:19006 | grep -q '<title>One Word</title>'
 ```
 
-Exit code 0 means ready. Run this after launch and before driving if anything looks off.
+Exit 0 means the web server is serving this app. Run this after launch, and again if anything looks off.
 
 ## Drive
 
-Use Playwright to drive the web build at `http://localhost:19006`. Install Playwright browsers first if not present: `npx playwright install chromium`.
+Chromium must be launched with a fake mic. Without these flags, `getUserMedia` fails, Record is a silent no-op (or shows `error-message`), and the loop never starts — that is a missing launch flag, not an expo-audio limitation.
 
-**Reference implementation**: `.cursor/skills/verify-one-word/verify-one-word.spec.ts`
+```text
+--use-fake-ui-for-media-stream
+--use-fake-device-for-media-stream
+```
 
-Harness skeleton:
+Install Chromium if needed: `npx playwright install chromium`.
 
-```typescript
-import { test, expect, Page } from '@playwright/test';
+Copy the script below to `/tmp/verify-one-word.spec.ts` and run it. Do not add a spec to the repo.
 
-test('pronunciation practice flow', async ({ page, context }) => {
-  // Grant microphone permission automatically
-  await context.grantPermissions(['microphone']);
-  
-  await page.goto('http://localhost:19006');
-  
-  // Wait for app to load - today's word should appear
-  await expect(page.locator('text=/Today/i')).toBeVisible({ timeout: 10000 });
-  
-  // Verify word display: pinyin, hanzi, translation visible
-  // Verify tone contour SVGs are rendered
-  
-  // Click the record button (mic icon)
-  const recordButton = page.locator('button, div[role="button"]').filter({ 
-    has: page.locator('svg[data-name="Ionicons"], svg').filter({ hasText: /mic/i }).or(
-      page.locator('[class*="mic"]')
-    )
-  }).first();
-  
-  // Start recording (changes to "Recording..." state)
-  await recordButton.click();
-  
-  // Wait 1 second (simulating recording)
-  await page.waitForTimeout(1000);
-  
-  // Stop recording (click again)
-  await recordButton.click();
-  
-  // Wait for scoring to complete - verdicts should appear
-  await expect(page.locator('text=/syllable|correct|tone/i')).toBeVisible({ timeout: 5000 });
-  
-  // Verify per-syllable results are shown (checkmarks or X's)
-  // Verify tone contours now show the user's attempt overlay
-  
-  // If not passed, verify "Try again" button appears and click it
-  const tryAgainButton = page.locator('text=/Try again/i');
-  if (await tryAgainButton.isVisible()) {
-    await tryAgainButton.click();
-    // State resets to initial
-    await expect(page.locator('text=/Record/i')).toBeVisible();
+```bash
+VERIFY_ARTIFACTS=/opt/cursor/artifacts/verify-one-word-$(date +%s) \
+npx --yes playwright@1.57.0 test /tmp/verify-one-word.spec.ts --output /tmp/verify-one-word-playwright
+```
+
+```ts
+import { expect, test } from '@playwright/test';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+const APP = 'http://localhost:19006';
+const ARTIFACTS =
+  process.env.VERIFY_ARTIFACTS ?? `/opt/cursor/artifacts/verify-one-word-${Date.now()}`;
+const MAX_ATTEMPTS = 20;
+
+test.use({
+  launchOptions: {
+    args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'],
+  },
+  permissions: ['microphone'],
+  viewport: { width: 390, height: 844 },
+});
+
+test('word, record, score, retry, pass, history, settings', async ({ page }) => {
+  fs.mkdirSync(ARTIFACTS, { recursive: true });
+  const shot = (name: string) => page.screenshot({ path: path.join(ARTIFACTS, name), fullPage: true });
+
+  await page.goto(APP, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+
+  const pinyinEl = page.getByTestId('word-pinyin');
+  await expect(pinyinEl).toBeVisible({ timeout: 60_000 });
+  const pinyin = (await pinyinEl.innerText()).trim();
+  expect(pinyin.length).toBeGreaterThan(0);
+  const syllableCount = pinyin.split(/\s+/).length;
+  expect(syllableCount).toBeGreaterThan(0);
+
+  const record = page.getByTestId('record-button');
+  const result = page.getByTestId('result');
+  const tryAgain = page.getByTestId('try-again-button');
+  const passed = page.getByTestId('passed');
+  const play = page.getByTestId('play-button');
+  const paths = page.locator('svg path');
+
+  await expect(record).toBeVisible();
+  await expect(paths).toHaveCount(syllableCount);
+  await shot('01-today.png');
+
+  let sawFail = false;
+  let sawPass = false;
+
+  for (let i = 1; i <= MAX_ATTEMPTS && !(sawFail && sawPass); i += 1) {
+    await expect(record).toHaveAttribute('aria-label', 'Record');
+    await record.click();
+    await expect(record).toHaveAttribute('aria-label', 'Stop recording');
+    if (i === 1) await shot('02-recording.png');
+    await page.waitForTimeout(800);
+    await record.click();
+
+    await expect(result).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId('error-message')).toHaveCount(0);
+    await expect(play).toBeVisible();
+    await expect(page.getByText(/^syllable /)).toHaveCount(syllableCount);
+    await expect(paths).toHaveCount(syllableCount * 2);
+
+    if (await passed.isVisible()) {
+      await expect(tryAgain).toHaveCount(0);
+      sawPass = true;
+      await shot(`03-passed-attempt${i}.png`);
+    } else {
+      await expect(tryAgain).toBeVisible();
+      await expect(passed).toHaveCount(0);
+      sawFail = true;
+      await shot(`04-failed-attempt${i}.png`);
+      await tryAgain.click();
+      await expect(result).toHaveCount(0);
+      await expect(paths).toHaveCount(syllableCount);
+      await shot(`05-after-retry-attempt${i}.png`);
+    }
   }
-  
-  // If passed state reached, verify "Passed!" badge
-  const passedBadge = page.locator('text=/Passed!/i');
-  // Note: StubScorer is random, so pass state may not appear on first try
-  
-  // Navigate to History screen
-  const historyButton = page.locator('button, div[role="button"]').filter({
-    has: page.locator('svg[data-name="Ionicons"]').filter({ hasText: /time/i }).or(
-      page.locator('[class*="time"]')
-    )
-  }).first();
-  await historyButton.click();
-  await expect(page.locator('text=/History/i')).toBeVisible();
-  await expect(page.locator('text=/Coming soon/i')).toBeVisible();
-  
-  // Navigate back
-  await page.goBack();
-  
-  // Navigate to Settings screen
-  const settingsButton = page.locator('button, div[role="button"]').filter({
-    has: page.locator('svg[data-name="Ionicons"]').filter({ hasText: /settings/i }).or(
-      page.locator('[class*="settings"]')
-    )
-  }).first();
-  await settingsButton.click();
-  await expect(page.locator('text=/Settings/i')).toBeVisible();
-  await expect(page.locator('text=/Coming soon/i')).toBeVisible();
+
+  if (!sawFail || !sawPass) {
+    throw new Error(
+      `need both a fail+retry and a pass within ${MAX_ATTEMPTS} attempts (fail=${sawFail} pass=${sawPass})`,
+    );
+  }
+
+  await play.click();
+
+  await page.getByTestId('history-button').click();
+  await expect(page.getByTestId('back-button')).toBeVisible();
+  await expect(record).toBeHidden();
+  await expect(page.getByText('Nothing here yet.')).toBeVisible();
+  await shot('06-history.png');
+  await page.getByTestId('back-button').click();
+  await expect(record).toBeVisible();
+  await expect(page.getByTestId('back-button')).toHaveCount(0);
+
+  await page.getByTestId('settings-button').click();
+  await expect(page.getByTestId('back-button')).toBeVisible();
+  await expect(record).toBeHidden();
+  await expect(page.getByText('Nothing here yet.')).toBeVisible();
+  await shot('07-settings.png');
+  await page.getByTestId('back-button').click();
+  await expect(record).toBeVisible();
 });
 ```
 
-**Selector strategy**: Icons are `@expo/vector-icons` Ionicons rendered as SVGs. Find clickable elements by filtering for buttons/touchables containing specific icon names (mic, time-outline, settings-outline). Text content works for labels and state ("Recording...", "Try again", "Passed!").
+**Handles** (react-native-web maps `testID` to `data-testid`):
 
-**Web recording limitation**: The app uses `expo-av` for recording, which does not fully support web audio recording in Playwright. The microphone permission can be granted with `context.grantPermissions(['microphone'])`, but actual recording state changes do not occur on web. This is a known limitation of expo-av on web, not a bug in the app. Verification should focus on UI structure (button visibility, layout) rather than functional recording. On native platforms (iOS/Android), recording works as expected.
+| Control | testID |
+|---|---|
+| Today's pinyin | `word-pinyin` |
+| Record / stop | `record-button` (`aria-label` `Record` or `Stop recording`) |
+| Score card | `result` |
+| Play back | `play-button` |
+| Retry | `try-again-button` |
+| Pass badge | `passed` |
+| History | `history-button` |
+| Settings | `settings-button` |
+| In-app back | `back-button` |
+| Mic / record error | `error-message` |
 
-**Tone contours**: Rendered as `react-native-svg` Path elements. When scored, the user's tone overlay appears (orange path, 60% opacity). Verify by checking that multiple Path elements exist in the SVG after scoring. (Note: scoring only occurs if recording completes, which doesn't work on web — see limitation above.)
+Do not click icons by glyph, SVG, or coordinates. Do not use `page.goBack()` — History and Settings are in-memory screens; the URL never changes.
+
+Record, score, retry, and pass are required. Loop until a fail (click Try again, assert reset) and a pass have both been seen, then fail if `MAX_ATTEMPTS` is hit. Stub scoring is random (~0.7 chance each syllable is correct). After a pass, Record stays live and starts a new attempt (no Try again). `startRecording` resets prior results.
+
+A Record click that leaves `aria-label` on `Record` means Chromium has no mic device: relaunch with the fake-device flags.
 
 ## Evidence
 
-Capture screenshots at each major state:
+Write under `/opt/cursor/artifacts/verify-one-word-<unix>/` (or `$VERIFY_ARTIFACTS`). Keep that directory; Cleanup does not delete it.
 
-1. **Initial state**: Word displayed with tone contours, record button ready
-2. **Recording state**: "Recording..." label visible
-3. **Scored state**: Per-syllable verdicts shown (checkmarks/X's), tone overlays visible
-4. **Retry flow**: "Try again" button clicked, state reset to initial
-5. **Passed state**: "Passed!" badge visible (if reached)
-6. **History screen**: "Coming soon" placeholder
-7. **Settings screen**: "Coming soon" placeholder
+Required shots: today, recording, a failed score with overlay + Try again, after retry (overlay gone), a pass, History, Settings. Capture the click and the resulting state, not only the last screen.
 
-Save screenshots to `/opt/cursor/artifacts/verify-one-word-<timestamp>/` with descriptive names. Each verification run creates a fresh timestamped directory.
-
-**Proof standards**: Exercise the real user path via Playwright driving the DOM. Capture both the action (button clicked, state changed) and the resulting UI. Verify navigation actually switches screens. Due to expo-av web limitations, the recording flow cannot be fully exercised in web builds — verify UI structure and presence of recording button instead. For full end-to-end recording verification, use native platform testing (iOS Simulator or Android Emulator). The StubScorer is the production boundary — it always runs on native; the random scoring is intentional for this MVP, not a mock.
+Proof is this user path on the web build. The stub scorer is the real scorer in this app; it ignores the audio. The fake device supplies a synthetic blob so recording can start.
 
 ## Cleanup
 
-1. Kill the Expo dev server process (by PID saved at launch)
-2. Remove any temp files (Playwright state, Metro cache if corrupted)
-3. Leave evidence artifacts in `/opt/cursor/artifacts/verify-one-word-<timestamp>/`
-
-Cleanup order: Kill server, then clean temp state. Never delete evidence.
-
-## Helpers
-
-None. All operations use standard CLI tools (npx, curl, playwright) and are shown inline above.
+1. Kill the Expo PID saved at launch.
+2. Remove `/tmp/verify-one-word.spec.ts` and `/tmp/verify-one-word-playwright` if you created them.
+3. Leave `$VERIFY_ARTIFACTS` in place.

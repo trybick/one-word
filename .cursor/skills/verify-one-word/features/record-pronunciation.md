@@ -1,56 +1,28 @@
 # Record pronunciation
 
-Record the user's pronunciation attempt via microphone.
+The user records an attempt with the mic, then the app scores it.
 
 ## Sub-features
 
-- Mic permission request (granted automatically in test)
-- Record button (double-ring circle with mic icon)
-- Recording state ("Recording..." label, button changes to red border)
-- Stop recording (click again or long press)
-- Audio captured as blob URI (no real audio required in test)
+- Idle Record control (`aria-label` `Record`).
+- Recording (`aria-label` `Stop recording`).
+- Stop, which leads to scoring and `result`.
 
 ## How to get to it (user POV)
 
-From the main screen (today's word), tap the large circular record button in the center-bottom area. The button shows a mic icon and "Record" label. Tapping starts recording; tapping again stops it.
+From Today, tap Record. Tap again (Stop) to finish.
 
 ## Driving it with Playwright
 
-```typescript
-// Grant microphone permission before navigation
-await context.grantPermissions(['microphone']);
+Preconditions: fake-device Chromium flags (see `SKILL.md`). `word-pinyin` visible.
 
-await page.goto('http://localhost:19006');
-await expect(page.locator('text=/Today/i')).toBeVisible({ timeout: 10000 });
-
-// Find the record button (has mic icon)
-const recordButton = page.locator('button, div[role="button"]').filter({ 
-  has: page.locator('svg[data-name="Ionicons"], svg').filter({ hasText: /mic/i }).or(
-    page.locator('[class*="mic"]')
-  )
-}).first();
-
-await expect(recordButton).toBeVisible();
-
-// Start recording
-await recordButton.click();
-await expect(page.locator('text=/Recording.../i')).toBeVisible();
-
-// Wait 1 second (simulating user speaking)
-await page.waitForTimeout(1000);
-
-// Stop recording
-await recordButton.click();
-
-// Recording stops and scoring begins
-await expect(page.locator('text=/Recording.../i')).not.toBeVisible();
-```
-
-**Observable end state**: Recording state visible while active ("Recording..." label, red button border). After stopping, state transitions to scored and results appear.
+- **Start.** `await page.getByTestId('record-button').click()`. `await expect(page.getByTestId('record-button')).toHaveAttribute('aria-label', 'Stop recording')`.
+- **Stop.** After ~800ms, click `record-button` again.
+- **Landed.** `await expect(page.getByTestId('result')).toBeVisible({ timeout: 15_000 })`. `await expect(page.getByTestId('error-message')).toHaveCount(0)`.
+- **Proof.** Screenshot while `aria-label` is `Stop recording`.
 
 ## Gotchas
 
-- On web, `expo-av` recording creates a blob URL. No actual audio capture happens in Playwright tests
-- Microphone permission must be granted via `context.grantPermissions(['microphone'])` before navigation, or the app shows an alert and recording fails
-- The button UI is a TouchableOpacity rendered as a div, not a native button element
-- Recording immediately triggers scoring when stopped (no separate "submit" step)
+- Without the fake mic flags, Record does not enter the recording state. Fail the run; do not skip scoring.
+- Permission is requested on Record, not on load. The fake-ui flag auto-accepts the prompt.
+- Do not click by mic glyph or coordinates.

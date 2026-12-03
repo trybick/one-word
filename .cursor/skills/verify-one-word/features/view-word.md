@@ -1,44 +1,30 @@
 # View today's word
 
-Display today's word with pinyin, hanzi, translation, and tone contours for each syllable.
+The Today screen shows the day's pinyin, hanzi, translation, and a Chao contour per syllable.
 
 ## Sub-features
 
-- Pinyin display (large, spaced syllables)
-- Hanzi character with red seal badge
-- English translation
-- "spoken as" label with full pinyin
-- Tone contour SVG for each syllable (shows expected tone shape)
-- Syllable labels below each contour
+- `word-pinyin` is the hero pinyin string.
+- Hanzi plus the 每日一字 seal.
+- English translation.
+- One contour SVG path per syllable, labeled with the spoken syllable.
 
 ## How to get to it (user POV)
 
-This is the initial screen when the app loads. The "Today" header confirms which screen you're on.
+This is the first screen. History and Settings return here via the back control.
 
 ## Driving it with Playwright
 
-```typescript
-await page.goto('http://localhost:19006');
-await expect(page.locator('text=/Today/i')).toBeVisible({ timeout: 10000 });
+Preconditions: app loaded at `http://localhost:19006`, Doctor green.
 
-// Verify word components are visible
-const pinyin = page.locator('text=/[a-z]+/i').first(); // e.g., "dà jiā"
-const hanzi = page.locator('text=/[\u4e00-\u9fff]+/').first();
-const translation = page.locator('text=/spoken as/i');
-
-await expect(pinyin).toBeVisible();
-await expect(hanzi).toBeVisible();
-await expect(translation).toBeVisible();
-
-// Verify tone contours are rendered (SVG elements)
-const contours = page.locator('svg').filter({ has: page.locator('path[stroke]') });
-await expect(contours.first()).toBeVisible();
-```
-
-**Observable end state**: Word information and tone contours are rendered. Pinyin, hanzi, translation visible. At least one tone contour SVG present (one per syllable).
+- **Wait for the word.** `await expect(page.getByTestId('word-pinyin')).toBeVisible({ timeout: 60_000 })`.
+- **Read it.** `const pinyin = (await page.getByTestId('word-pinyin').innerText()).trim()`. `expect(pinyin.length).toBeGreaterThan(0)`. `syllableCount = pinyin.split(/\s+/).length`.
+- **Contours.** `await expect(page.locator('svg path')).toHaveCount(syllableCount)`.
+- **Record is idle.** `await expect(page.getByTestId('record-button')).toHaveAttribute('aria-label', 'Record')`.
+- **Proof.** Screenshot `01-today.png` with pinyin, hanzi, and contours visible.
 
 ## Gotchas
 
-- The word is deterministic (based on day offset from epoch), so the same word appears every verification run on the same day
-- Tone contours use `react-native-svg` which renders differently on web (SVG) vs native (custom drawing)
-- The "Play native audio" button is disabled in this MVP (shows but does nothing)
+- The word is `getWordOfDay()` from the local calendar date, not a fixed fixture. Always read `word-pinyin`.
+- `spoken as …` only renders when spoken pinyin differs from dictionary pinyin. Do not require it.
+- `native-audio-button` is disabled. Do not click it.
