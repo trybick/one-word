@@ -22,7 +22,7 @@ go run .
 ```
 
 The server refuses to start if `DATABASE_URL`, `LINK_BASE_URL` or `EMAIL_MODE` is missing or invalid.
-`PORT` (default `8080`) is the only optional setting.
+`PORT` (default `8080`) and `TRUSTED_PROXY_CIDRS` (comma-separated CIDRs; empty means ignore `X-Forwarded-For`) are optional.
 
 There is no app or web landing for the emailed link yet. That is follow-up work (deep link / web page that POSTs the token). Until then, copy the token from the dev log:
 
@@ -37,7 +37,7 @@ curl localhost:8080/api/me -H "Authorization: Bearer <session_token>"
 
 | Endpoint | Auth | Notes |
 | --- | --- | --- |
-| `POST /auth/request-link` `{"email"}` | | Emails a single-use link valid for 15 minutes. One per mailbox (local-part `+tag` stripped) and per IP per minute (`429` + `Retry-After`). A new link marks earlier unused links for that address used. |
+| `POST /auth/request-link` `{"email"}` | | Emails a single-use link valid for 15 minutes. Tagged addresses share a per-mailbox minute limit; a bare address is only limited against itself. Each mailbox also has a cap of 5 links per hour. Each client IP may be issued 5 links per minute (IPv6 is masked to `/64`; `X-Forwarded-For` is used only from `TRUSTED_PROXY_CIDRS`). `429` + `Retry-After`. A new link marks earlier unused links for that address used. |
 | `POST /auth/verify` `{"token"}` | | Redeems the link and returns `{"session_token","user"}`. Any bad link gives the same `400`. |
 | `POST /auth/logout` | session | Deletes the session. |
 | `GET /api/me` | session | |

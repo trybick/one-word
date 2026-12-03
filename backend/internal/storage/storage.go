@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/oneword/backend/internal/auth"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -34,45 +35,63 @@ func New(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
 }
 
-// IssueMagicToken stores the token hash unless a token was already issued for
-// this mailbox (email with any +tag stripped) within minInterval. Unused
-// tokens for the exact address are marked used so only the latest link works.
-func (s *Store) IssueMagicToken(ctx context.Context, hash []byte, email, mailbox string, minInterval time.Duration) (bool, error) {
+// IssueMagicToken stores the token hash unless the per-address or per-mailbox
+// limits are hit. Unused tokens for the exact address are marked used so only
+// the latest link works.
+//
+// A bare address (email == mailbox) is limited only against that exact email
+// for the short interval, so a +tag request cannot lock the user out. Tagged
+// requests check the whole mailbox. Everyone shares a per-mailbox hourly cap.
+func (s *Store) IssueMagicToken(ctx context.Context, hash []byte, email, mailbox string) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
 
-	// Serializes concurrent requests for the same mailbox so the check below is exact.
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1::text))`, mailbox); err != nil {
 		return false, err
 	}
+
 	var recent bool
-	err = tx.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM magic_tokens
-			WHERE created_at > now() - make_interval(secs => $1)
-			  AND (
-				email = $2 OR email = $3
-				OR (
-					split_part(email, '@', 2) = split_part($2, '@', 2)
-					AND split_part(email, '@', 1) LIKE split_part($2, '@', 1) || '+%'
-				)
-			  )
-		)`, minInterval.Seconds(), mailbox, email).Scan(&recent)
+	if email == mailbox {
+		err = tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM magic_tokens
+				WHERE email = $1 AND created_at > now() - make_interval(secs => $2)
+			)`, email, auth.LinkRequestInterval.Seconds()).Scan(&recent)
+	} else {
+		err = tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM magic_tokens
+				WHERE mailbox = $1 AND created_at > now() - make_interval(secs => $2)
+			)`, mailbox, auth.LinkRequestInterval.Seconds()).Scan(&recent)
+	}
 	if err != nil {
 		return false, err
 	}
 	if recent {
 		return false, nil
 	}
+
+	var n int
+	err = tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM magic_tokens
+		WHERE mailbox = $1 AND created_at > now() - make_interval(secs => $2)`,
+		mailbox, auth.LinkHourlyWindow.Seconds()).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	if n >= auth.LinkHourlyCap {
+		return false, nil
+	}
+
 	if _, err := tx.Exec(ctx, `
 		UPDATE magic_tokens SET used_at = now() WHERE email = $1 AND used_at IS NULL`, email); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO magic_tokens (token_hash, email) VALUES ($1, $2)`, hash, email); err != nil {
+		INSERT INTO magic_tokens (token_hash, email, mailbox) VALUES ($1, $2, $3)`, hash, email, mailbox); err != nil {
 		return false, err
 	}
 	return true, tx.Commit(ctx)
@@ -167,12 +186,45 @@ func (s *Store) ListAttempts(ctx context.Context, userID string, limit int) ([]A
 	return attempts, rows.Err()
 }
 
-// DeleteExpired removes magic tokens older than magicTTL and expired sessions.
+const deleteBatch = 10000
+
+// DeleteExpired removes magic tokens older than magicTTL and expired sessions, in batches.
 func (s *Store) DeleteExpired(ctx context.Context, magicTTL time.Duration) error {
-	if _, err := s.pool.Exec(ctx,
-		`DELETE FROM magic_tokens WHERE created_at <= now() - make_interval(secs => $1)`, magicTTL.Seconds()); err != nil {
-		return err
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tag, err := s.pool.Exec(ctx, `
+			DELETE FROM magic_tokens
+			WHERE ctid IN (
+				SELECT ctid FROM magic_tokens
+				WHERE created_at <= now() - make_interval(secs => $1)
+				LIMIT $2
+			)`, magicTTL.Seconds(), deleteBatch)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			break
+		}
 	}
-	_, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE expires_at <= now()`)
-	return err
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tag, err := s.pool.Exec(ctx, `
+			DELETE FROM sessions
+			WHERE ctid IN (
+				SELECT ctid FROM sessions
+				WHERE expires_at <= now()
+				LIMIT $1
+			)`, deleteBatch)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			break
+		}
+	}
+	return nil
 }

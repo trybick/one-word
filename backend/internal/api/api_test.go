@@ -74,10 +74,12 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
+	return newEnvWith(t, nil)
+}
+
+func newEnvWith(t *testing.T, trusted []*net.IPNet) *env {
+	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Fatal("TEST_DATABASE_URL is required")
-	}
 	ctx := context.Background()
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -98,22 +100,40 @@ func newEnv(t *testing.T) *env {
 
 	e := &env{t: t, pool: pool, store: storage.New(pool), mail: &capturedMail{links: map[string]string{}}}
 	base, _ := url.Parse("https://app.test/signin")
-	e.srv = httptest.NewServer(api.NewServer(e.store, e.mail, base).Handler())
+	e.srv = httptest.NewServer(api.NewServer(e.store, e.mail, base).WithTrustedProxies(trusted).Handler())
 	t.Cleanup(e.srv.Close)
 	return e
 }
 
 func (e *env) do(method, path, bearer string, body any) (int, map[string]any) {
 	e.t.Helper()
-	return e.exchange(method, path, bearer, "Bearer ", "", body)
+	return e.doReq(method, path, body, func(req *http.Request) {
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+	})
 }
 
 func (e *env) doIP(method, path, ip string, body any) (int, map[string]any) {
 	e.t.Helper()
-	return e.exchange(method, path, "", "", ip, body)
+	return e.doReq(method, path, body, func(req *http.Request) {
+		req.RemoteAddr = net.JoinHostPort(ip, "1")
+	})
 }
 
 func (e *env) exchange(method, path, bearer, scheme, ip string, body any) (int, map[string]any) {
+	e.t.Helper()
+	return e.doReq(method, path, body, func(req *http.Request) {
+		if bearer != "" {
+			req.Header.Set("Authorization", scheme+bearer)
+		}
+		if ip != "" {
+			req.RemoteAddr = net.JoinHostPort(ip, "1")
+		}
+	})
+}
+
+func (e *env) doReq(method, path string, body any, mutate func(*http.Request)) (int, map[string]any) {
 	e.t.Helper()
 	var rdr io.Reader = http.NoBody
 	switch b := body.(type) {
@@ -128,27 +148,27 @@ func (e *env) exchange(method, path, bearer, scheme, ip string, body any) (int, 
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if bearer != "" {
-		req.Header.Set("Authorization", scheme+bearer)
+	direct := false
+	if mutate != nil {
+		mutate(req)
+		direct = req.RemoteAddr != ""
 	}
-	if ip != "" {
-		req.RemoteAddr = net.JoinHostPort(ip, "1")
-		rec := httptest.NewRecorder()
-		e.srv.Config.Handler.ServeHTTP(rec, req)
-		resp := rec.Result()
+	read := func(resp *http.Response) (int, map[string]any) {
 		defer resp.Body.Close()
 		out := map[string]any{}
 		json.NewDecoder(resp.Body).Decode(&out)
 		return resp.StatusCode, out
 	}
+	if direct {
+		rec := httptest.NewRecorder()
+		e.srv.Config.Handler.ServeHTTP(rec, req)
+		return read(rec.Result())
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	out := map[string]any{}
-	json.NewDecoder(resp.Body).Decode(&out)
-	return resp.StatusCode, out
+	return read(resp)
 }
 
 // insertToken stores a fresh magic token for email without going through the rate-limited endpoint.
@@ -159,7 +179,7 @@ func (e *env) insertToken(email string) string {
 		e.t.Fatal(err)
 	}
 	if _, err := e.pool.Exec(context.Background(),
-		`INSERT INTO magic_tokens (token_hash, email) VALUES ($1, $2)`, hash, email); err != nil {
+		`INSERT INTO magic_tokens (token_hash, email, mailbox) VALUES ($1, $2, $3)`, hash, email, auth.Mailbox(email)); err != nil {
 		e.t.Fatal(err)
 	}
 	return token
@@ -379,7 +399,7 @@ func TestLinkRequestsAreRateLimitedPerEmail(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				ok, err := e.store.IssueMagicToken(context.Background(), hash, "gina@example.com", "gina@example.com", time.Minute)
+				ok, err := e.store.IssueMagicToken(context.Background(), hash, "gina@example.com", "gina@example.com")
 				if err != nil {
 					t.Error(err)
 					return
@@ -411,8 +431,8 @@ func TestLinkRequestsAreRateLimitedPerEmail(t *testing.T) {
 	if statuses[200] != 1 || statuses[429] != 49 {
 		t.Errorf("HTTP statuses %v, want one 200 and forty-nine 429", statuses)
 	}
-	if status, _ := e.do("POST", "/auth/request-link", "", map[string]string{"email": "hal@example.com"}); status != 429 {
-		t.Errorf("same IP, other mailbox: %d, want 429", status)
+	if status, _ := e.do("POST", "/auth/request-link", "", map[string]string{"email": "hal@example.com"}); status != 200 {
+		t.Errorf("same IP, other mailbox after one issue: %d, want 200 (burst)", status)
 	}
 }
 
@@ -551,16 +571,19 @@ func TestPlusTagAndPerIPLimits(t *testing.T) {
 	if status, _ := e.doIP("POST", "/auth/request-link", "10.0.0.2", body("victim+2@example.com")); status != 429 {
 		t.Fatalf("+tag from another IP still shares the mailbox: %d", status)
 	}
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.0.0.3", body("victim@example.com")); status != 200 {
+		t.Fatalf("bare address must not be locked out by +tags: %d", status)
+	}
 
 	e = newEnv(t)
 	if status, _ := e.doIP("POST", "/auth/request-link", "10.1.0.1", body("a@example.com")); status != 200 {
 		t.Fatalf("first address from IP: %d", status)
 	}
-	if status, _ := e.doIP("POST", "/auth/request-link", "10.1.0.1", body("b@example.com")); status != 429 {
-		t.Fatalf("second address from same IP: %d, want 429", status)
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.1.0.1", body("b@example.com")); status != 200 {
+		t.Fatalf("second address from same IP within burst: %d", status)
 	}
-	if status, _ := e.doIP("POST", "/auth/request-link", "10.1.0.2", body("b@example.com")); status != 200 {
-		t.Fatalf("same mailbox from a new IP: %d", status)
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.1.0.2", body("c@example.com")); status != 200 {
+		t.Fatalf("new IP: %d", status)
 	}
 }
 
@@ -606,5 +629,157 @@ func TestLowercaseBearerAndJSONErrors(t *testing.T) {
 	}
 	if status, body := e.do("GET", "/auth/verify", "", nil); status != 405 || body["error"] != "method not allowed" {
 		t.Fatalf("405: %d %v", status, body)
+	}
+}
+
+func TestIPBurst(t *testing.T) {
+	e := newEnv(t)
+	ip := "10.9.0.1"
+	for i := 0; i < auth.IPBurst; i++ {
+		email := fmt.Sprintf("burst%d@example.com", i)
+		if status, _ := e.doIP("POST", "/auth/request-link", ip, map[string]string{"email": email}); status != 200 {
+			t.Fatalf("burst %d: %d", i, status)
+		}
+	}
+	if status, _ := e.doIP("POST", "/auth/request-link", ip, map[string]string{"email": "burst-over@example.com"}); status != 429 {
+		t.Fatalf("burst+1: want 429")
+	}
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.9.0.2", map[string]string{"email": "burst-over@example.com"}); status != 200 {
+		t.Fatalf("other IP: want 200")
+	}
+}
+
+func TestHourlyMailboxCap(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < auth.LinkHourlyCap; i++ {
+		email := fmt.Sprintf("cap+%d@example.com", i)
+		_, hash, err := auth.NewToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.pool.Exec(context.Background(),
+			`INSERT INTO magic_tokens (token_hash, email, mailbox, created_at)
+			 VALUES ($1, $2, $3, now() - interval '2 minutes')`, hash, email, "cap@example.com"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.8.0.1", map[string]string{"email": "cap@example.com"}); status != 429 {
+		t.Fatalf("hourly cap: %d, want 429", status)
+	}
+}
+
+func TestIPLimitRecordsOnlyIssuedLinks(t *testing.T) {
+	e := newEnv(t)
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.7.0.1", map[string]string{"email": "issued@example.com"}); status != 200 {
+		t.Fatalf("seed: %d", status)
+	}
+	if status, _ := e.doIP("POST", "/auth/request-link", "10.7.0.2", map[string]string{"email": "issued+1@example.com"}); status != 429 {
+		t.Fatalf("mailbox 429: %d", status)
+	}
+	for i := 0; i < auth.IPBurst; i++ {
+		email := fmt.Sprintf("after-429-%d@example.com", i)
+		if status, _ := e.doIP("POST", "/auth/request-link", "10.7.0.2", map[string]string{"email": email}); status != 200 {
+			t.Fatalf("IP must not consume a slot on a mailbox 429 (burst %d): %d", i, status)
+		}
+	}
+}
+
+func TestStalledOversizedBodyGetsImmediate413(t *testing.T) {
+	e := newEnv(t)
+	pr, pw := io.Pipe()
+	req, err := http.NewRequest("POST", e.srv.URL+"/auth/request-link", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = 100000
+	req.Header.Set("Content-Type", "application/json")
+
+	done := make(chan int, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			done <- -1
+			return
+		}
+		resp.Body.Close()
+		done <- resp.StatusCode
+	}()
+	payload := append([]byte(`{"email":"`), bytes.Repeat([]byte("x"), 20<<10)...)
+	if _, err := pw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code := <-done:
+		if code != 413 {
+			t.Fatalf("status %d, want 413", code)
+		}
+	case <-time.After(2 * time.Second):
+		pw.Close()
+		t.Fatal("413 was not immediate")
+	}
+	pw.Close()
+}
+
+func TestIPv6MaskedTo64(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < auth.IPBurst; i++ {
+		ip := fmt.Sprintf("2001:db8:1::%d", i+1)
+		email := fmt.Sprintf("v6-%d@example.com", i)
+		if status, _ := e.doIP("POST", "/auth/request-link", ip, map[string]string{"email": email}); status != 200 {
+			t.Fatalf("%s: %d", ip, status)
+		}
+	}
+	if status, _ := e.doIP("POST", "/auth/request-link", "2001:db8:1::99", map[string]string{"email": "v6-over@example.com"}); status != 429 {
+		t.Fatalf("same /64: want 429")
+	}
+	if status, _ := e.doIP("POST", "/auth/request-link", "2001:db8:2::1", map[string]string{"email": "v6-over@example.com"}); status != 200 {
+		t.Fatalf("other /64: want 200")
+	}
+}
+
+func TestXForwardedForTrustedVsUntrusted(t *testing.T) {
+	_, cidr, err := net.ParseCIDR("10.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnvWith(t, []*net.IPNet{cidr})
+	body := func(email string) map[string]string { return map[string]string{"email": email} }
+	throughProxy := func(xff, email string) int {
+		status, _ := e.doReq("POST", "/auth/request-link", body(email), func(req *http.Request) {
+			req.RemoteAddr = "10.0.0.1:1"
+			req.Header.Set("X-Forwarded-For", xff)
+		})
+		return status
+	}
+
+	for i := 0; i < auth.IPBurst; i++ {
+		if status := throughProxy("203.0.113.10", fmt.Sprintf("xff-a-%d@example.com", i)); status != 200 {
+			t.Fatalf("trusted proxy, client A burst %d: %d", i, status)
+		}
+	}
+	if status := throughProxy("203.0.113.10", "xff-a-over@example.com"); status != 429 {
+		t.Fatalf("trusted proxy must limit client A: %d", status)
+	}
+	if status := throughProxy("203.0.113.11, 10.0.0.2", "xff-b@example.com"); status != 200 {
+		t.Fatalf("trusted proxy, client B (rightmost untrusted hop) should not share A's bucket: %d", status)
+	}
+
+	e = newEnvWith(t, []*net.IPNet{cidr})
+	var status int
+	for i := 0; i < auth.IPBurst; i++ {
+		status, _ = e.doReq("POST", "/auth/request-link", body(fmt.Sprintf("spoof%d@example.com", i)), func(req *http.Request) {
+			req.RemoteAddr = "198.51.100.9:1"
+			req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
+		})
+		if status != 200 {
+			t.Fatalf("untrusted peer burst %d: %d", i, status)
+		}
+	}
+	status, _ = e.doReq("POST", "/auth/request-link", body("spoof-over@example.com"), func(req *http.Request) {
+		req.RemoteAddr = "198.51.100.9:1"
+		req.Header.Set("X-Forwarded-For", "203.0.113.99")
+	})
+	if status != 429 {
+		t.Fatalf("untrusted peer must ignore XFF and share RemoteAddr bucket: %d", status)
 	}
 }

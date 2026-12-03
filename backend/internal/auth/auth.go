@@ -13,6 +13,10 @@ import (
 const (
 	MagicLinkTTL        = 15 * time.Minute
 	LinkRequestInterval = time.Minute
+	LinkHourlyCap       = 5
+	LinkHourlyWindow    = time.Hour
+	IPBurst             = 5
+	IPBurstWindow       = time.Minute
 	SessionTTL          = 30 * 24 * time.Hour
 )
 

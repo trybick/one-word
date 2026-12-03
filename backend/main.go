@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -37,12 +38,7 @@ func run() error {
 		return err
 	}
 
-	poolCfg, err := pgxpool.ParseConfig(cfg.databaseURL)
-	if err != nil {
-		return fmt.Errorf("DATABASE_URL: %w", err)
-	}
-	poolCfg.ConnConfig.RuntimeParams["statement_timeout"] = "5s"
-	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
+	pool, err := pgxpool.New(context.Background(), cfg.databaseURL)
 	if err != nil {
 		return fmt.Errorf("connect to database: %w", err)
 	}
@@ -58,7 +54,7 @@ func run() error {
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.port,
-		Handler:           withTimeout(api.NewServer(store, cfg.sender, cfg.linkBase).Handler(), requestTimeout),
+		Handler:           withTimeout(api.NewServer(store, cfg.sender, cfg.linkBase).WithTrustedProxies(cfg.trusted).Handler(), requestTimeout),
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
@@ -72,13 +68,17 @@ func run() error {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
-		stop() // second SIGTERM/SIGINT uses the default action and kills the process
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		err := srv.Shutdown(shutdownCtx)
-		cancelBase()
-		return err
+		return beginShutdown(stop, srv, cancelBase)
 	}
+}
+
+func beginShutdown(stop context.CancelFunc, srv *http.Server, cancelBase context.CancelFunc) error {
+	stop() // second SIGTERM/SIGINT uses the default action and kills the process
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := srv.Shutdown(shutdownCtx)
+	cancelBase()
+	return err
 }
 
 type config struct {
@@ -86,6 +86,7 @@ type config struct {
 	linkBase    *url.URL
 	sender      email.Sender
 	port        string
+	trusted     []*net.IPNet
 }
 
 func parseConfig(getenv func(string) string) (config, error) {
@@ -111,7 +112,30 @@ func parseConfig(getenv func(string) string) (config, error) {
 	if c.port == "" {
 		c.port = "8080"
 	}
+	c.trusted, err = parseCIDRs(getenv("TRUSTED_PROXY_CIDRS"))
+	if err != nil {
+		return c, err
+	}
 	return c, nil
+}
+
+func parseCIDRs(s string) ([]*net.IPNet, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, nil
+	}
+	var out []*net.IPNet
+	for _, p := range strings.Split(s, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		_, n, err := net.ParseCIDR(p)
+		if err != nil {
+			return nil, fmt.Errorf("TRUSTED_PROXY_CIDRS: %q is not a CIDR", p)
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }
 
 func newSender(mode string) (email.Sender, error) {
