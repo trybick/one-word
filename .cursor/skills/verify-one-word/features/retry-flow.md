@@ -13,9 +13,9 @@ On a failing result, tap Try again.
 
 ## Driving it with Playwright
 
-Preconditions: the mixed stub attempt is on screen (`passed` absent).
+Preconditions: a mixed stub attempt is on screen (`passed` absent).
 
-Click `try-again-button` and assert reset. This branch is required: Drive always records the mixed fail before the all-correct pass. Full assertions: `SKILL.md` Drive, fail arm.
+Click `try-again-button` and assert reset. Required after both `[wrong, correct]` and `[correct, wrong]`. Full assertions: `SKILL.md` Drive, `retry`.
 
 ## Gotchas
 

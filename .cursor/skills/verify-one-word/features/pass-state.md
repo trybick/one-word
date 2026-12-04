@@ -21,4 +21,4 @@ Preconditions: Drive the `pass` stub script through Record → Stop.
 ## Gotchas
 
 - Pass is not terminal. Do not instruct the user to refresh in order to record again.
-- Checking only the first syllable is a fail: the mixed attempt (first correct, second wrong) must not show `passed`.
+- Checking only the first or only the last syllable is a fail: both `[wrong, correct]` and `[correct, wrong]` must show Try again, not Passed.

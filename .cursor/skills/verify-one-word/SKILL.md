@@ -61,12 +61,12 @@ VERIFY_ARTIFACTS=/opt/cursor/artifacts/verify-one-word-$(date +%s) \
 
 If `/opt/cursor/artifacts` is not writable, set `VERIFY_ARTIFACTS` to a directory you can write.
 
-The stub scorer is `Math.random() < 0.7 ? expected : others[floor(random * others.length)]`. The script installs a `Math.random` stand-in and arms it **after** Record starts and **before** Stop, so the record/stop path is real but the verdicts are known. Do not change the app.
+The stub scorer is `Math.random() < 0.7 ? expected : others[floor(random * others.length)]`. The script replaces `Math.random` only when the stack is inside `score` (`Object.score`), so a draw in `recorder.stop` cannot consume the sequence. Arm **after** Record starts and **before** Stop. Do not change the app.
 
-Pinned local noon on 2026-12-04 is 谢谢 (`xièxie`): tones 4 then 5. A mixed script makes syllable 0 correct and syllable 1 actual tone 1 (`others[0]` for a 5th-tone syllable).
+Pinned local noon on 2026-12-04 is 谢谢 (`xièxie`): tones 4 then 5, target contours `51` and `1`. `others[0]` for a wrong 4th tone is 1; for a wrong 5th tone it is also 1. Drive three Record → Stop attempts: `[wrong, correct]`, `[correct, wrong]`, then all-correct.
 
 ```ts
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -81,9 +81,13 @@ const WORD = {
   translation: 'thank you',
   spoken: ['xiè', 'xie'] as const,
   tones: [4, 5] as const,
+  contours: ['51', '1'] as const,
 };
 const TONE_CONTOUR: Record<number, string> = { 1: '55', 2: '35', 3: '214', 4: '51', 5: '3' };
-const MIXED_WRONG = 1;
+const INK = '#2C1810';
+const RED = '#A0442C';
+
+type ScoreKind = 'pass' | 'firstWrong' | 'secondWrong';
 
 const toneName = (t: number) => (t === 5 ? 'the neutral tone' : `tone ${t}`);
 
@@ -105,6 +109,16 @@ const pathFor = (contour: string, width = 110, height = 70) => {
   }, '');
 };
 
+const isHex = (value: string | null, hex: string) => {
+  if (!value) return false;
+  const n = value.replace(/\s/g, '').toLowerCase();
+  const h = hex.toLowerCase();
+  const r = parseInt(h.slice(1, 3), 16);
+  const g = parseInt(h.slice(3, 5), 16);
+  const b = parseInt(h.slice(5, 7), 16);
+  return n === h || n === `rgb(${r},${g},${b})`;
+};
+
 test.use({
   launchOptions: {
     args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'],
@@ -123,15 +137,21 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
 
   await page.addInitScript(() => {
     const orig = Math.random.bind(Math);
+    const seqs: Record<string, number[]> = {
+      firstWrong: [0.9, 0, 0],
+      secondWrong: [0, 0.9, 0],
+    };
     let kind: string | null = null;
     let n = 0;
+    const inScorer = () => {
+      const s = new Error().stack || '';
+      return s.includes('Object.score') || /at score\b/.test(s);
+    };
     Math.random = () => {
+      if (!kind || !inScorer()) return orig();
       if (kind === 'pass') return 0;
-      if (kind === 'mixed') {
-        const seq = [0, 0.9, 0];
-        return n < seq.length ? seq[n++] : orig();
-      }
-      return orig();
+      const seq = seqs[kind];
+      return n < seq.length ? seq[n++] : orig();
     };
     (window as unknown as { __scoreKind: (k: string | null) => void }).__scoreKind = (k) => {
       kind = k;
@@ -162,23 +182,33 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
   await expect(record).toBeVisible();
   await shot('01-today.png');
 
-  const arm = (kind: 'pass' | 'mixed') =>
+  const rowPaths = (k: number) => contours.nth(k).locator('path');
+
+  const assertTargets = async () => {
+    for (let k = 0; k < syllableCount; k += 1) {
+      const target = rowPaths(k).first();
+      await expect(target).toHaveAttribute('d', pathFor(WORD.contours[k]));
+      expect(isHex(await target.getAttribute('stroke'), INK), `target ${k} stroke`).toBe(true);
+    }
+  };
+  await assertTargets();
+
+  const arm = (kind: ScoreKind) =>
     page.evaluate((k) => {
       (window as unknown as { __scoreKind: (x: string) => void }).__scoreKind(k);
     }, kind);
 
-  const recordStop = async (kind: 'pass' | 'mixed') => {
+  const recordStop = async (kind: ScoreKind, recordingShot?: string) => {
     await expect(record).toHaveAttribute('aria-label', 'Record');
     await record.click();
     await expect(record).toHaveAttribute('aria-label', 'Stop recording');
+    if (recordingShot) await shot(recordingShot);
     await arm(kind);
     await page.waitForTimeout(800);
     await record.click();
     await expect(result).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId('error-message')).toHaveCount(0);
   };
-
-  const rowPaths = (k: number) => contours.nth(k).locator('path');
 
   const assertRows = async (actuals: number[]) => {
     await expect(page.getByText(/^syllable /)).toHaveCount(syllableCount);
@@ -192,14 +222,20 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
     expect(details).toEqual(
       actuals.map((a, i) => (a === WORD.tones[i] ? 'correct' : `You said ${toneName(a)}.`)),
     );
+    await assertTargets();
     for (let k = 0; k < syllableCount; k += 1) {
       const wrong = actuals[k] !== WORD.tones[k];
       await expect(rowPaths(k)).toHaveCount(wrong ? 2 : 1);
       if (wrong) {
-        const d = await rowPaths(k).evaluateAll((ps) =>
-          ps.map((x) => (x as Element).getAttribute('d')),
-        );
-        expect(d[1], `row ${k} overlay`).toBe(pathFor(TONE_CONTOUR[actuals[k]]));
+        const overlay = rowPaths(k).nth(1);
+        const d = await overlay.getAttribute('d');
+        expect(d, `row ${k} overlay`).toBe(pathFor(TONE_CONTOUR[actuals[k]]));
+        expect(isHex(await overlay.getAttribute('stroke'), RED), `row ${k} overlay stroke`).toBe(true);
+        const opacityAttr = await overlay.getAttribute('opacity');
+        const computed = await overlay.evaluate((el) => Number(getComputedStyle(el).opacity));
+        const opacity = opacityAttr == null ? computed : Number(opacityAttr);
+        expect(opacity, `row ${k} overlay opacity`).toBeGreaterThan(0);
+        expect(computed, `row ${k} overlay painted`).toBeGreaterThan(0);
       }
     }
     const allCorrect = actuals.every((a, i) => a === WORD.tones[i]);
@@ -207,17 +243,26 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
     await expect(tryAgain).toHaveCount(allCorrect ? 0 : 1);
   };
 
-  await recordStop('mixed');
-  await shot('02-recording.png');
+  const retry = async () => {
+    await tryAgain.click();
+    await expect(result).toHaveCount(0);
+    await expect(rowPaths(0)).toHaveCount(1);
+    await expect(rowPaths(1)).toHaveCount(1);
+    await assertTargets();
+  };
+
+  await recordStop('firstWrong', '02-recording.png');
   await expect(play).toBeVisible();
   await play.click();
-  await assertRows([WORD.tones[0], MIXED_WRONG]);
-  await shot('04-failed-attempt.png');
-  await tryAgain.click();
-  await expect(result).toHaveCount(0);
-  await expect(contours.nth(0).locator('path')).toHaveCount(1);
-  await expect(contours.nth(1).locator('path')).toHaveCount(1);
+  await assertRows([1, WORD.tones[1]]);
+  await shot('04-failed-first-wrong.png');
+  await retry();
   await shot('05-after-retry.png');
+
+  await recordStop('secondWrong');
+  await assertRows([WORD.tones[0], 1]);
+  await shot('04-failed-second-wrong.png');
+  await retry();
 
   await recordStop('pass');
   await assertRows([...WORD.tones]);
@@ -261,21 +306,21 @@ test('word, record, score, retry, pass, history, settings', async ({ page }) => 
 | In-app back | `back-button` |
 | Mic / record error | `error-message` |
 
-Tone contours are `svg:has(line)`. Overlay paths exist only on wrong syllables: one `path` when correct, two when wrong. Check the overlay `d` against `TONE_CONTOUR[actual]` (the stub's known actual), not merely "different from the target".
+Tone contours are `svg:has(line)`. The first `path` in each is the target: its `d` must match the pinned word's contour (`51` then `1` for 谢谢) and its stroke must be ink (`#2C1810`). Overlay paths exist only on wrong syllables: `d` matches `TONE_CONTOUR[actual]`, stroke is red (`#A0442C`), opacity > 0.
 
 History and Settings titles are `getByRole('heading', { name })`.
 
 Do not click icons by glyph, SVG, or coordinates. Do not use `page.goBack()`.
 
-Both a mixed fail (first syllable correct, second wrong) and an all-correct pass are required, each through Record → Stop. After a pass, Record stays live. `passed` is shown only when every row is `correct`.
+Required Record → Stop attempts: `[wrong, correct]`, `[correct, wrong]`, then all-correct. Each fail must show Try again and no Passed. `passed` only when every row is `correct`. Scripted `Math.random` applies only inside `score`.
 
 ## Evidence
 
 Write under `/opt/cursor/artifacts/verify-one-word-<unix>/` (or `$VERIFY_ARTIFACTS`). Keep that directory; Cleanup does not delete it.
 
-Required shots: today (谢谢), recording/scored mixed fail with overlay + Try again, after retry, pass, History, Settings.
+Required shots: today (谢谢), **while Recording** (`Stop recording` visible), mixed fail with overlay + Try again, after retry, pass, History, Settings.
 
-Proof is this user path on the web build. The stub scorer is the real scorer; the fake device supplies a blob so recording can start. Verdicts are forced only by intercepting `Math.random` in the page.
+Proof is this user path on the web build. The stub scorer is the real scorer; the fake device supplies a blob so recording can start. Verdicts are forced only by intercepting `Math.random` calls from `score`.
 
 ## Cleanup
 

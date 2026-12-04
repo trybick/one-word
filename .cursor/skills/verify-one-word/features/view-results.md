@@ -5,8 +5,8 @@ After a recording stops, each syllable gets a verdict. Wrong syllables get a red
 ## Sub-features
 
 - `result` with one `syllable …` row per syllable.
-- One contour `path` when the row is correct, two when it is wrong.
-- Overlay `d` matches `TONE_CONTOUR[actual]`, not merely a different string from the target.
+- Target `path` `d` matches the pinned word's contours; overlay only on wrong rows.
+- Overlay stroke is visible red (`#A0442C`, opacity > 0) and `d` is `TONE_CONTOUR[actual]`.
 - `play-button`.
 - `try-again-button` or `passed`, matching whether every row is `correct`.
 
@@ -23,5 +23,5 @@ Assert labels and per-row path counts against that script. Full assertions: `SKI
 ## Gotchas
 
 - `svg path` on the whole page also matches icon SVGs. Scope to `svg:has(line)`.
-- `expect(d[1]).not.toBe(d[0])` is not enough: a missing overlay makes `d[1]` undefined, which still passes.
-- The stub ignores audio. Known verdicts come from intercepting `Math.random`, not from the fake device's samples.
+- A missing overlay or opacity 0 still yields a `d` string check if you only compare path data. Assert stroke and opacity too.
+- Scripted `Math.random` is scoped to `score`. Do not feed a page-wide sequence.

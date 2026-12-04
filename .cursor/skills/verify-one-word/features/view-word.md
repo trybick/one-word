@@ -17,7 +17,7 @@ This is the first screen. History and Settings return here via the back control.
 
 Preconditions: app loaded, Doctor green, clock pinned to 2026-12-04 noon.
 
-Expect `word-pinyin` `xièxie`, hanzi 谢谢, translation `thank you`, spoken labels `xiè` and `xie`. Full locators: `SKILL.md` Drive, through `01-today.png`.
+Expect `word-pinyin` `xièxie`, hanzi 谢谢, translation `thank you`, spoken labels `xiè` and `xie`, target contour `d` `51` then `1`. Full locators: `SKILL.md` Drive, through `01-today.png`.
 
 ## Gotchas
 

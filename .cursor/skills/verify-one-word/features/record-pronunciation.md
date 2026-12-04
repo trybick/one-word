@@ -21,4 +21,4 @@ Click `record-button`, assert `Stop recording`, arm the stub `Math.random` scrip
 ## Gotchas
 
 - Without the fake mic flags, Record stays on `Record` and `error-message` appears. Read it; do not skip scoring.
-- Arm the stub after Record starts and before Stop so getUserMedia is not fed scripted random values.
+- Arm the stub after Record starts and before Stop. Only `score`'s `Math.random` calls are scripted.
