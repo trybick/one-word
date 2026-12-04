@@ -15,12 +15,12 @@ This is the first screen. History and Settings return here via the back control.
 
 ## Driving it with Playwright
 
-Preconditions: app loaded, Doctor green.
+Preconditions: app loaded, Doctor green, clock pinned to 2026-12-04 noon.
 
-Open Today and wait for `word-pinyin`. Count syllables as `svg:has(line)`, not by splitting pinyin. Record is idle. Full locators and assertions: `SKILL.md` Drive, through `01-today.png`.
+Expect `word-pinyin` `xièxie`, hanzi 谢谢, translation `thank you`, spoken labels `xiè` and `xie`. Full locators: `SKILL.md` Drive, through `01-today.png`.
 
 ## Gotchas
 
-- The word is `getWordOfDay()` from the local calendar date. Always read `word-pinyin`; do not hardcode it.
-- `spoken as …` only renders when spoken pinyin differs from dictionary pinyin. Do not require it.
+- `getWordOfDay` uses the local calendar date. Without `page.clock.setFixedTime`, the word changes day to day.
+- `spoken as …` only renders when spoken pinyin differs from dictionary pinyin. 谢谢 does not show it.
 - `native-audio-button` is disabled. Do not click it.

@@ -13,11 +13,10 @@ On a failing result, tap Try again.
 
 ## Driving it with Playwright
 
-Preconditions: `result` is visible and `passed` is not.
+Preconditions: the mixed stub attempt is on screen (`passed` absent).
 
-Click `try-again-button` and assert reset. This branch is required (at least once in `MIN_ATTEMPTS`). Full assertions: `SKILL.md` Drive, fail arm of the loop.
+Click `try-again-button` and assert reset. This branch is required: Drive always records the mixed fail before the all-correct pass. Full assertions: `SKILL.md` Drive, fail arm.
 
 ## Gotchas
 
-- If twenty scored attempts all pass, fail the run.
 - After a pass there is no Try again; Record starts a new attempt instead.

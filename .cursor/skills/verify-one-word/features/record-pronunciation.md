@@ -16,9 +16,9 @@ From Today, tap Record. Tap again (Stop) to finish.
 
 Preconditions: fake-device Chromium flags (see `SKILL.md`).
 
-Click `record-button`, assert `Stop recording`, wait briefly, click again, assert `result` with no `error-message`. Full locators: `SKILL.md` Drive, the attempt loop.
+Click `record-button`, assert `Stop recording`, arm the stub `Math.random` script, click Stop, assert `result` with no `error-message`. Full locators: `SKILL.md` Drive, `recordStop`.
 
 ## Gotchas
 
 - Without the fake mic flags, Record stays on `Record` and `error-message` appears. Read it; do not skip scoring.
-- Permission is requested on Record, not on load. The fake-ui flag auto-accepts the prompt.
+- Arm the stub after Record starts and before Stop so getUserMedia is not fed scripted random values.
