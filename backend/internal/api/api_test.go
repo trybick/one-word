@@ -56,10 +56,12 @@ func (c *capturedMail) token(t *testing.T, to string) string {
 }
 
 func TestMain(m *testing.M) {
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		fmt.Fprintln(os.Stderr, "TEST_DATABASE_URL is required (Postgres). Refusing to skip the API suite silently.")
+	dsn, err := storage.IsolatedDSN(context.Background(), "api")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	os.Setenv("TEST_DATABASE_URL", dsn)
 	os.Exit(m.Run())
 }
 
@@ -316,15 +318,17 @@ func TestHappyPath(t *testing.T) {
 }
 
 func TestMagicLinkIsSingleUseUnderConcurrency(t *testing.T) {
+	const email = "dave@example.com"
+	sessionsFor := `SELECT count(*) FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.email = $1`
 	for _, existingUser := range []bool{false, true} {
 		for try := 0; try < raceTries; try++ {
 			t.Run(fmt.Sprintf("existing=%v/%d", existingUser, try), func(t *testing.T) {
 				e := newEnv(t)
 				if existingUser {
-					e.login("dave@example.com")
+					e.login(email)
 				}
-				token := e.insertToken("dave@example.com")
-				before := e.count(`SELECT count(*) FROM sessions`)
+				token := e.insertToken(email)
+				before := e.count(sessionsFor, email)
 
 				var mu sync.Mutex
 				var ok, rejected int
@@ -342,7 +346,7 @@ func TestMagicLinkIsSingleUseUnderConcurrency(t *testing.T) {
 				if ok != 1 || rejected != 19 {
 					t.Fatalf("%d succeeded, %d rejected; want 1 and 19", ok, rejected)
 				}
-				if n := e.count(`SELECT count(*) FROM sessions`) - before; n != 1 {
+				if n := e.count(sessionsFor, email) - before; n != 1 {
 					t.Fatalf("%d sessions issued, want 1", n)
 				}
 			})
