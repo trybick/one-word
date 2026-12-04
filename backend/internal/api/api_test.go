@@ -56,10 +56,12 @@ func (c *capturedMail) token(t *testing.T, to string) string {
 }
 
 func TestMain(m *testing.M) {
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		fmt.Fprintln(os.Stderr, "TEST_DATABASE_URL is required (Postgres). Refusing to skip the API suite silently.")
+	dsn, err := storage.IsolatedDSN(context.Background(), "api")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	os.Setenv("TEST_DATABASE_URL", dsn)
 	os.Exit(m.Run())
 }
 

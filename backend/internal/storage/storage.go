@@ -109,37 +109,43 @@ func (s *Store) IssueMagicToken(ctx context.Context, hash []byte, email, mailbox
 	return true, 0, tx.Commit(ctx)
 }
 
-// Login redeems a magic token and creates the user's session in one statement.
+// Login redeems a magic token and creates the user's session in one transaction.
 // It returns ErrNotFound if the token is unknown, already used, or expired.
 func (s *Store) Login(ctx context.Context, magicHash, sessionHash []byte, magicTTL, sessionTTL time.Duration) (User, error) {
-	var u User
-	err := s.pool.QueryRow(ctx, `
-		WITH redeemed AS (
-			UPDATE magic_tokens
-			SET used_at = now()
-			WHERE token_hash = $1 AND used_at IS NULL AND created_at > now() - make_interval(secs => $2)
-			RETURNING email
-		),
-		usr AS (
-			INSERT INTO users (email)
-			SELECT email FROM redeemed
-			ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email
-			RETURNING id, email, created_at
-		),
-		sess AS (
-			INSERT INTO sessions (token_hash, user_id, expires_at)
-			SELECT $3, id, now() + make_interval(secs => $4)
-			FROM usr
-			RETURNING user_id
-		)
-		SELECT usr.id, usr.email, usr.created_at
-		FROM usr JOIN sess ON sess.user_id = usr.id`,
-		magicHash, magicTTL.Seconds(), sessionHash, sessionTTL.Seconds(),
-	).Scan(&u.ID, &u.Email, &u.CreatedAt)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return User{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var email string
+	err = tx.QueryRow(ctx, `
+		UPDATE magic_tokens SET used_at = now()
+		WHERE token_hash = $1 AND used_at IS NULL AND created_at > now() - make_interval(secs => $2)
+		RETURNING email`, magicHash, magicTTL.Seconds()).Scan(&email)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
-	return u, err
+	if err != nil {
+		return User{}, err
+	}
+
+	var u User
+	err = tx.QueryRow(ctx, `
+		INSERT INTO users (email) VALUES ($1)
+		ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email
+		RETURNING id, email, created_at`, email).Scan(&u.ID, &u.Email, &u.CreatedAt)
+	if err != nil {
+		return User{}, err
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO sessions (token_hash, user_id, expires_at)
+		VALUES ($1, $2, now() + make_interval(secs => $3))`, sessionHash, u.ID, sessionTTL.Seconds())
+	if err != nil {
+		return User{}, err
+	}
+	return u, tx.Commit(ctx)
 }
 
 // SessionUser returns the user owning an unexpired session, or ErrNotFound.
