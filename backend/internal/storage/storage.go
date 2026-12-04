@@ -37,64 +37,76 @@ func New(pool *pgxpool.Pool) *Store {
 
 // IssueMagicToken stores the token hash unless the per-address or per-mailbox
 // limits are hit. Unused tokens for the exact address are marked used so only
-// the latest link works.
+// the latest link works. Issuance is recorded on link_issuances, which outlives
+// the 15-minute redemption token so the hourly cap survives cleanup.
 //
-// A bare address (email == mailbox) is limited only against that exact email
-// for the short interval, so a +tag request cannot lock the user out. Tagged
-// requests check the whole mailbox. Everyone shares a per-mailbox hourly cap.
-func (s *Store) IssueMagicToken(ctx context.Context, hash []byte, email, mailbox string) (bool, error) {
+// A bare address (email == mailbox) is limited only against that exact email,
+// so tagged requests cannot spend its minute or hourly allowance. Tagged
+// requests check the whole mailbox.
+func (s *Store) IssueMagicToken(ctx context.Context, hash []byte, email, mailbox string) (bool, time.Duration, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	defer tx.Rollback(ctx)
 
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1::text))`, mailbox); err != nil {
-		return false, err
+		return false, 0, err
 	}
 
 	var recent bool
 	if email == mailbox {
 		err = tx.QueryRow(ctx, `
 			SELECT EXISTS (
-				SELECT 1 FROM magic_tokens
+				SELECT 1 FROM link_issuances
 				WHERE email = $1 AND created_at > now() - make_interval(secs => $2)
 			)`, email, auth.LinkRequestInterval.Seconds()).Scan(&recent)
 	} else {
 		err = tx.QueryRow(ctx, `
 			SELECT EXISTS (
-				SELECT 1 FROM magic_tokens
+				SELECT 1 FROM link_issuances
 				WHERE mailbox = $1 AND created_at > now() - make_interval(secs => $2)
 			)`, mailbox, auth.LinkRequestInterval.Seconds()).Scan(&recent)
 	}
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if recent {
-		return false, nil
+		return false, auth.LinkRequestInterval, nil
 	}
 
 	var n int
-	err = tx.QueryRow(ctx, `
-		SELECT COUNT(*) FROM magic_tokens
-		WHERE mailbox = $1 AND created_at > now() - make_interval(secs => $2)`,
-		mailbox, auth.LinkHourlyWindow.Seconds()).Scan(&n)
+	if email == mailbox {
+		err = tx.QueryRow(ctx, `
+			SELECT COUNT(*) FROM link_issuances
+			WHERE email = $1 AND created_at > now() - make_interval(secs => $2)`,
+			email, auth.LinkHourlyWindow.Seconds()).Scan(&n)
+	} else {
+		err = tx.QueryRow(ctx, `
+			SELECT COUNT(*) FROM link_issuances
+			WHERE mailbox = $1 AND created_at > now() - make_interval(secs => $2)`,
+			mailbox, auth.LinkHourlyWindow.Seconds()).Scan(&n)
+	}
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if n >= auth.LinkHourlyCap {
-		return false, nil
+		return false, auth.LinkHourlyWindow, nil
 	}
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE magic_tokens SET used_at = now() WHERE email = $1 AND used_at IS NULL`, email); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO magic_tokens (token_hash, email, mailbox) VALUES ($1, $2, $3)`, hash, email, mailbox); err != nil {
-		return false, err
+		return false, 0, err
 	}
-	return true, tx.Commit(ctx)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO link_issuances (email, mailbox) VALUES ($1, $2)`, email, mailbox); err != nil {
+		return false, 0, err
+	}
+	return true, 0, tx.Commit(ctx)
 }
 
 // Login redeems a magic token and creates the user's session in one transaction.
@@ -188,43 +200,47 @@ func (s *Store) ListAttempts(ctx context.Context, userID string, limit int) ([]A
 
 const deleteBatch = 10000
 
-// DeleteExpired removes magic tokens older than magicTTL and expired sessions, in batches.
-func (s *Store) DeleteExpired(ctx context.Context, magicTTL time.Duration) error {
+func deleteExpiredBatches(ctx context.Context, pool *pgxpool.Pool, q string, args ...any) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		tag, err := s.pool.Exec(ctx, `
+		tag, err := pool.Exec(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return nil
+		}
+	}
+}
+
+// DeleteExpired removes redemption tokens older than magicTTL, issuance rows
+// older than the hourly quota window, and expired sessions, in batches.
+func (s *Store) DeleteExpired(ctx context.Context, magicTTL time.Duration) error {
+	if err := deleteExpiredBatches(ctx, s.pool, `
 			DELETE FROM magic_tokens
 			WHERE ctid IN (
 				SELECT ctid FROM magic_tokens
 				WHERE created_at <= now() - make_interval(secs => $1)
 				LIMIT $2
-			)`, magicTTL.Seconds(), deleteBatch)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			break
-		}
+			)`, magicTTL.Seconds(), deleteBatch); err != nil {
+		return err
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		tag, err := s.pool.Exec(ctx, `
+	if err := deleteExpiredBatches(ctx, s.pool, `
+			DELETE FROM link_issuances
+			WHERE ctid IN (
+				SELECT ctid FROM link_issuances
+				WHERE created_at <= now() - make_interval(secs => $1)
+				LIMIT $2
+			)`, auth.LinkHourlyWindow.Seconds(), deleteBatch); err != nil {
+		return err
+	}
+	return deleteExpiredBatches(ctx, s.pool, `
 			DELETE FROM sessions
 			WHERE ctid IN (
 				SELECT ctid FROM sessions
 				WHERE expires_at <= now()
 				LIMIT $1
 			)`, deleteBatch)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			break
-		}
-	}
-	return nil
 }

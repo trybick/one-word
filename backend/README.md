@@ -37,7 +37,7 @@ curl localhost:8080/api/me -H "Authorization: Bearer <session_token>"
 
 | Endpoint | Auth | Notes |
 | --- | --- | --- |
-| `POST /auth/request-link` `{"email"}` | | Emails a single-use link valid for 15 minutes. Tagged addresses share a per-mailbox minute limit; a bare address is only limited against itself. Each mailbox also has a cap of 5 links per hour. Each client IP may be issued 5 links per minute (IPv6 is masked to `/64`; `X-Forwarded-For` is used only from `TRUSTED_PROXY_CIDRS`). `429` + `Retry-After`. A new link marks earlier unused links for that address used. |
+| `POST /auth/request-link` `{"email"}` | | Emails a single-use link valid for 15 minutes. Tagged addresses share per-mailbox minute and hourly (5) caps; a bare address is only limited against itself, so tags cannot spend its allowance. Each client IP may be issued 5 links per minute (IPv6 is masked to `/64`; `X-Forwarded-For` is read only from a trusted peer, every header value). `429` + `Retry-After` for the limit that applied. A new link marks earlier unused links for that address used. |
 | `POST /auth/verify` `{"token"}` | | Redeems the link and returns `{"session_token","user"}`. Any bad link gives the same `400`. |
 | `POST /auth/logout` | session | Deletes the session. |
 | `GET /api/me` | session | |
@@ -55,7 +55,7 @@ Sessions are `Authorization: Bearer <token>` (scheme is case-insensitive).
   would be burned by email link scanners. The client landing is not in this PR.
 - Redeeming a link is one `UPDATE ... WHERE used_at IS NULL AND created_at > now() - 15 minutes RETURNING`,
   in the same transaction that upserts the user and creates the session.
-- Expired links and sessions are deleted every 10 minutes.
+- Issuance rows live for the hourly quota window, separately from 15-minute redemption tokens. Expired tokens, old issuances, and expired sessions are deleted every 10 minutes.
 
 ## Tests
 
@@ -64,7 +64,7 @@ Sessions are `Authorization: Bearer <token>` (scheme is case-insensitive).
 ```bash
 docker compose exec postgres createdb -U oneword oneword_test
 export TEST_DATABASE_URL="postgres://oneword:$POSTGRES_PASSWORD@localhost:5432/oneword_test?sslmode=disable"
-go vet ./... && go test ./... -race -count=1
+go vet ./... && go test ./... -race -count=1 -p 1
 ```
 
 CI runs the same suite against `postgres:16`.

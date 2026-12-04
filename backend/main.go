@@ -46,26 +46,34 @@ func run() error {
 	if err := storage.Migrate(ctx, pool); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
+	ln, err := net.Listen("tcp", ":"+cfg.port)
+	if err != nil {
+		return err
+	}
+
 	store := storage.New(pool)
 	go cleanupLoop(ctx, store)
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
 
+	apiSrv := api.NewServer(store, cfg.sender, cfg.linkBase).WithTrustedProxies(cfg.trusted)
+	defer apiSrv.Close()
+
 	srv := &http.Server{
-		Addr:              ":" + cfg.port,
-		Handler:           withTimeout(api.NewServer(store, cfg.sender, cfg.linkBase).WithTrustedProxies(cfg.trusted).Handler(), requestTimeout),
+		Handler:           withTimeout(apiSrv.Handler(), requestTimeout),
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 	}
 	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
-	log.Printf("listening on %s", srv.Addr)
+	go func() { errc <- srv.Serve(ln) }()
+	log.Printf("listening on %s", ln.Addr())
 
 	select {
 	case err := <-errc:
+		stop()
 		return err
 	case <-ctx.Done():
 		return beginShutdown(stop, srv, cancelBase)

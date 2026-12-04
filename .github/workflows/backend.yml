@@ -29,8 +29,8 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
@@ -39,9 +39,11 @@ jobs:
           test -z "$(gofmt -l .)"
           go vet ./...
           go install honnef.co/go/tools/cmd/staticcheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@latest
           staticcheck ./...
+          govulncheck ./...
       - name: test
         env:
           CI: "true"
           TEST_DATABASE_URL: postgres://oneword:oneword@localhost:5432/oneword_test?sslmode=disable
-        run: go test ./... -race -count=1
+        run: go test ./... -race -count=1 -p 1

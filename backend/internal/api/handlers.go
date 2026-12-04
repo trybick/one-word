@@ -48,28 +48,31 @@ func (s *Server) handleRequestLink(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ip := clientIP(r, s.trusted)
-	if !s.ips.allow(ip) {
-		w.Header().Set("Retry-After", strconv.Itoa(int(auth.LinkRequestInterval.Seconds())))
+	release, ok := s.ips.reserve(ip)
+	if !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(auth.IPBurstWindow.Seconds())))
 		writeError(w, http.StatusTooManyRequests, "a link was requested recently, try again shortly")
 		return
 	}
 
 	token, hash, err := auth.NewToken()
 	if err != nil {
+		release()
 		serverError(w, "generate token", err)
 		return
 	}
-	issued, err := s.store.IssueMagicToken(r.Context(), hash, addr, auth.Mailbox(addr))
+	issued, retryAfter, err := s.store.IssueMagicToken(r.Context(), hash, addr, auth.Mailbox(addr))
 	if err != nil {
+		release()
 		serverError(w, "issue magic token", err)
 		return
 	}
 	if !issued {
-		w.Header().Set("Retry-After", strconv.Itoa(int(auth.LinkRequestInterval.Seconds())))
+		release()
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
 		writeError(w, http.StatusTooManyRequests, "a link was requested recently, try again shortly")
 		return
 	}
-	s.ips.record(ip)
 
 	link := *s.linkBase
 	q := link.Query()

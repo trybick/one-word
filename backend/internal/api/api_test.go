@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -65,11 +66,12 @@ func TestMain(m *testing.M) {
 const raceTries = 20
 
 type env struct {
-	t     *testing.T
-	pool  *pgxpool.Pool
-	store *storage.Store
-	srv   *httptest.Server
-	mail  *capturedMail
+	t      *testing.T
+	pool   *pgxpool.Pool
+	store  *storage.Store
+	apiSrv *api.Server
+	srv    *httptest.Server
+	mail   *capturedMail
 }
 
 func newEnv(t *testing.T) *env {
@@ -94,14 +96,18 @@ func newEnvWith(t *testing.T, trusted []*net.IPNet) *env {
 	if err := storage.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `TRUNCATE users, magic_tokens, sessions, attempts CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE users, magic_tokens, sessions, attempts, link_issuances CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 
 	e := &env{t: t, pool: pool, store: storage.New(pool), mail: &capturedMail{links: map[string]string{}}}
 	base, _ := url.Parse("https://app.test/signin")
-	e.srv = httptest.NewServer(api.NewServer(e.store, e.mail, base).WithTrustedProxies(trusted).Handler())
-	t.Cleanup(e.srv.Close)
+	e.apiSrv = api.NewServer(e.store, e.mail, base).WithTrustedProxies(trusted)
+	e.srv = httptest.NewServer(e.apiSrv.Handler())
+	t.Cleanup(func() {
+		e.srv.Close()
+		e.apiSrv.Close()
+	})
 	return e
 }
 
@@ -169,6 +175,46 @@ func (e *env) doReq(method, path string, body any, mutate func(*http.Request)) (
 		e.t.Fatal(err)
 	}
 	return read(resp)
+}
+
+func (e *env) doIPRetry(method, path, ip string, body any) (int, string) {
+	e.t.Helper()
+	return e.doRetry(method, path, body, func(req *http.Request) {
+		req.RemoteAddr = net.JoinHostPort(ip, "1")
+	})
+}
+
+func (e *env) doRetry(method, path string, body any, mutate func(*http.Request)) (int, string) {
+	e.t.Helper()
+	var rdr io.Reader = http.NoBody
+	switch b := body.(type) {
+	case nil:
+	case string:
+		rdr = strings.NewReader(b)
+	default:
+		raw, _ := json.Marshal(b)
+		rdr = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, e.srv.URL+path, rdr)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	direct := false
+	if mutate != nil {
+		mutate(req)
+		direct = req.RemoteAddr != ""
+	}
+	if direct {
+		rec := httptest.NewRecorder()
+		e.srv.Config.Handler.ServeHTTP(rec, req)
+		return rec.Code, rec.Header().Get("Retry-After")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode, resp.Header.Get("Retry-After")
 }
 
 // insertToken stores a fresh magic token for email without going through the rate-limited endpoint.
@@ -399,7 +445,7 @@ func TestLinkRequestsAreRateLimitedPerEmail(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				ok, err := e.store.IssueMagicToken(context.Background(), hash, "gina@example.com", "gina@example.com")
+				ok, _, err := e.store.IssueMagicToken(context.Background(), hash, "gina@example.com", "gina@example.com")
 				if err != nil {
 					t.Error(err)
 					return
@@ -568,8 +614,8 @@ func TestPlusTagAndPerIPLimits(t *testing.T) {
 	if status, _ := e.doIP("POST", "/auth/request-link", "10.0.0.1", body("victim+1@example.com")); status != 200 {
 		t.Fatalf("first +tag: %d", status)
 	}
-	if status, _ := e.doIP("POST", "/auth/request-link", "10.0.0.2", body("victim+2@example.com")); status != 429 {
-		t.Fatalf("+tag from another IP still shares the mailbox: %d", status)
+	if status, retry := e.doIPRetry("POST", "/auth/request-link", "10.0.0.2", body("victim+2@example.com")); status != 429 || retry != "60" {
+		t.Fatalf("+tag from another IP still shares the mailbox: %d retry %q, want 429 / 60", status, retry)
 	}
 	if status, _ := e.doIP("POST", "/auth/request-link", "10.0.0.3", body("victim@example.com")); status != 200 {
 		t.Fatalf("bare address must not be locked out by +tags: %d", status)
@@ -594,6 +640,9 @@ func TestNewLinkInvalidatesOld(t *testing.T) {
 	}
 	old := e.mail.token(t, "zoe@example.com")
 	if _, err := e.pool.Exec(context.Background(), `UPDATE magic_tokens SET created_at = now() - interval '61 seconds'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(context.Background(), `UPDATE link_issuances SET created_at = now() - interval '61 seconds'`); err != nil {
 		t.Fatal(err)
 	}
 	if status, _ := e.doIP("POST", "/auth/request-link", "10.2.0.2", map[string]string{"email": "zoe@example.com"}); status != 200 {
@@ -653,18 +702,19 @@ func TestHourlyMailboxCap(t *testing.T) {
 	e := newEnv(t)
 	for i := 0; i < auth.LinkHourlyCap; i++ {
 		email := fmt.Sprintf("cap+%d@example.com", i)
-		_, hash, err := auth.NewToken()
-		if err != nil {
-			t.Fatal(err)
-		}
 		if _, err := e.pool.Exec(context.Background(),
-			`INSERT INTO magic_tokens (token_hash, email, mailbox, created_at)
-			 VALUES ($1, $2, $3, now() - interval '2 minutes')`, hash, email, "cap@example.com"); err != nil {
+			`INSERT INTO link_issuances (email, mailbox, created_at)
+			 VALUES ($1, $2, now() - interval '2 minutes')`, email, "cap@example.com"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if status, _ := e.doIP("POST", "/auth/request-link", "10.8.0.1", map[string]string{"email": "cap@example.com"}); status != 429 {
-		t.Fatalf("hourly cap: %d, want 429", status)
+	status, retry := e.doIPRetry("POST", "/auth/request-link", "10.8.0.1", map[string]string{"email": "cap+more@example.com"})
+	if status != 429 || retry != "3600" {
+		t.Fatalf("tagged hourly cap: status %d retry %q, want 429 / 3600", status, retry)
+	}
+	status, retry = e.doIPRetry("POST", "/auth/request-link", "10.8.0.2", map[string]string{"email": "cap@example.com"})
+	if status != 200 {
+		t.Fatalf("bare address keeps its own hourly allowance: %d retry %q", status, retry)
 	}
 }
 
@@ -781,5 +831,195 @@ func TestXForwardedForTrustedVsUntrusted(t *testing.T) {
 	})
 	if status != 429 {
 		t.Fatalf("untrusted peer must ignore XFF and share RemoteAddr bucket: %d", status)
+	}
+}
+
+func TestHourlyQuotaSurvivesTokenCleanup(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < auth.LinkHourlyCap; i++ {
+		email := fmt.Sprintf("old+%d@clean.test", i)
+		_, hash, err := auth.NewToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mins := 20 + i
+		if _, err := e.pool.Exec(context.Background(),
+			`INSERT INTO magic_tokens (token_hash, email, mailbox, created_at)
+			 VALUES ($1, $2, $3, now() - make_interval(mins => $4))`, hash, email, "old@clean.test", mins); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.pool.Exec(context.Background(),
+			`INSERT INTO link_issuances (email, mailbox, created_at)
+			 VALUES ($1, $2, now() - make_interval(mins => $3))`, email, "old@clean.test", mins); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, retry := e.doIPRetry("POST", "/auth/request-link", "10.4.0.1", map[string]string{"email": "old+x@clean.test"})
+	if status != 429 || retry != "3600" {
+		t.Fatalf("before cleanup: status %d retry %q, want 429 / 3600", status, retry)
+	}
+	if err := e.store.DeleteExpired(context.Background(), auth.MagicLinkTTL); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count(`SELECT count(*) FROM magic_tokens WHERE mailbox = 'old@clean.test'`); n != 0 {
+		t.Fatalf("%d redemption tokens left after cleanup, want 0", n)
+	}
+	if n := e.count(`SELECT count(*) FROM link_issuances WHERE mailbox = 'old@clean.test'`); n != auth.LinkHourlyCap {
+		t.Fatalf("%d issuance rows left, want %d", n, auth.LinkHourlyCap)
+	}
+	status, retry = e.doIPRetry("POST", "/auth/request-link", "10.4.0.2", map[string]string{"email": "old+y@clean.test"})
+	if status != 429 || retry != "3600" {
+		t.Fatalf("after cleanup tagged: status %d retry %q, want 429 / 3600", status, retry)
+	}
+	status, retry = e.doIPRetry("POST", "/auth/request-link", "10.4.0.3", map[string]string{"email": "old@clean.test"})
+	if status != 200 {
+		t.Fatalf("bare still allowed after tags filled the shared budget: %d retry %q", status, retry)
+	}
+}
+
+func TestConcurrentSharedEgressQuota(t *testing.T) {
+	e := newEnv(t)
+	var mu sync.Mutex
+	statuses := map[int]int{}
+	parallel(8, func(i int) {
+		email := fmt.Sprintf("office%d@example.com", i)
+		status, _ := e.doIP("POST", "/auth/request-link", "203.0.113.50", map[string]string{"email": email})
+		mu.Lock()
+		statuses[status]++
+		mu.Unlock()
+	})
+	if statuses[200] != auth.IPBurst || statuses[429] != 8-auth.IPBurst {
+		t.Fatalf("statuses %v, want %d×200 and %d×429", statuses, auth.IPBurst, 8-auth.IPBurst)
+	}
+	if n := e.count(`SELECT count(*) FROM magic_tokens`); n != auth.IPBurst {
+		t.Fatalf("%d tokens, want %d", n, auth.IPBurst)
+	}
+}
+
+func TestProxyHeaderFieldEquivalence(t *testing.T) {
+	_, cidr, err := net.ParseCIDR("10.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnvWith(t, []*net.IPNet{cidr})
+	combined := func(n int) int {
+		status, _ := e.doReq("POST", "/auth/request-link", map[string]string{"email": fmt.Sprintf("comb%d@example.com", n)}, func(req *http.Request) {
+			req.RemoteAddr = "10.0.0.1:1"
+			req.Header.Set("X-Forwarded-For", fmt.Sprintf("10.0.0.2, 203.0.113.%d", n))
+		})
+		return status
+	}
+	for n := 1; n <= 6; n++ {
+		if status := combined(n); status != 200 {
+			t.Fatalf("combined client %d: %d", n, status)
+		}
+	}
+
+	e = newEnvWith(t, []*net.IPNet{cidr})
+	separate := func(n int) int {
+		status, _ := e.doReq("POST", "/auth/request-link", map[string]string{"email": fmt.Sprintf("sep%d@example.com", n)}, func(req *http.Request) {
+			req.RemoteAddr = "10.0.0.1:1"
+			req.Header.Del("X-Forwarded-For")
+			req.Header.Add("X-Forwarded-For", "10.0.0.2")
+			req.Header.Add("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", n))
+		})
+		return status
+	}
+	for n := 1; n <= 6; n++ {
+		if status := separate(n); status != 200 {
+			t.Fatalf("separate-field client %d: %d (Get-only XFF treats them as one bucket)", n, status)
+		}
+	}
+}
+
+func TestLimiterTickerStopsWhenServerCloses(t *testing.T) {
+	e := newEnv(t)
+	base, _ := url.Parse("https://app.test/signin")
+	var servers []*api.Server
+	var https []*httptest.Server
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 10; i++ {
+			s := api.NewServer(e.store, e.mail, base)
+			h := httptest.NewServer(s.Handler())
+			servers = append(servers, s)
+			https = append(https, h)
+		}
+		for i := range servers {
+			https[i].Close()
+			servers[i].Close()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not stop limiter tickers")
+	}
+
+	before := runtime.NumGoroutine()
+	servers, https = nil, nil
+	for i := 0; i < 10; i++ {
+		s := api.NewServer(e.store, e.mail, base)
+		h := httptest.NewServer(s.Handler())
+		servers = append(servers, s)
+		https = append(https, h)
+	}
+	for i := range servers {
+		https[i].Close()
+		servers[i].Close()
+	}
+	time.Sleep(50 * time.Millisecond)
+	after := runtime.NumGoroutine()
+	if after > before+5 {
+		t.Fatalf("limiter tickers still alive: goroutines before %d after %d", before, after)
+	}
+}
+
+func TestOversizedTrailingWhitespaceIs413(t *testing.T) {
+	e := newEnv(t)
+	body := `{"email":"sized@example.test"}` + strings.Repeat(" ", 20<<10)
+	if status, _ := e.do("POST", "/auth/request-link", "", body); status != 413 {
+		t.Fatalf("trailing whitespace past MaxBytes: %d, want 413", status)
+	}
+}
+
+func TestMailboxBackfillMatchesGo(t *testing.T) {
+	sql, err := os.ReadFile("../storage/migrations/003_mailbox.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(sql, []byte(`regexp_replace(email, '\+[^@]*@', '@')`)) {
+		t.Fatal("003 backfill must strip +tag only from the local part")
+	}
+	e := newEnv(t)
+	email := "upgrade@example+tag.test"
+	if auth.Mailbox(email) != email {
+		t.Fatalf("Go mailbox %q", auth.Mailbox(email))
+	}
+	var sqlMailbox string
+	if err := e.pool.QueryRow(context.Background(),
+		`SELECT regexp_replace($1, '\+[^@]*@', '@')`, email).Scan(&sqlMailbox); err != nil {
+		t.Fatal(err)
+	}
+	if sqlMailbox != email {
+		t.Fatalf("SQL backfill %q, want %q", sqlMailbox, email)
+	}
+	_, hash, err := auth.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(context.Background(),
+		`INSERT INTO magic_tokens (token_hash, email, mailbox) VALUES ($1, $2, $3)`,
+		hash, email, auth.Mailbox(email)); err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if err := e.pool.QueryRow(context.Background(),
+		`SELECT mailbox FROM magic_tokens WHERE email = $1`, email).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != email {
+		t.Fatalf("stored mailbox %q", stored)
 	}
 }

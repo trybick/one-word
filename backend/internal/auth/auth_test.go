@@ -58,4 +58,7 @@ func TestMailbox(t *testing.T) {
 	if got := Mailbox("victim@example.com"); got != "victim@example.com" {
 		t.Errorf("got %q", got)
 	}
+	if got := Mailbox("upgrade@example+tag.test"); got != "upgrade@example+tag.test" {
+		t.Errorf("plus in the domain must stay: got %q", got)
+	}
 }
