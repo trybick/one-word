@@ -9,16 +9,19 @@ interface IconButtonProps {
   label: string;
   testID: string;
   onPress: () => void;
+  disabled?: boolean;
 }
 
-export function IconButton({ icon, label, testID, onPress }: IconButtonProps) {
+export function IconButton({ icon, label, testID, onPress, disabled }: IconButtonProps) {
   return (
     <Pressable
       testID={testID}
       accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityState={disabled ? { disabled: true } : undefined}
+      disabled={disabled}
       onPress={onPress}
-      style={styles.slot}>
+      style={[styles.slot, disabled && styles.disabled]}>
       <Ionicons name={icon} size={24} color={colors.ink} />
     </Pressable>
   );
@@ -63,4 +66,5 @@ const styles = StyleSheet.create({
     color: colors.ink,
     letterSpacing: 0.5,
   },
+  disabled: { opacity: 0.35 },
 });

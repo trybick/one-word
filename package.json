@@ -29,7 +29,7 @@
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
     "lint": "expo lint",
-    "test": "node --experimental-strip-types --no-warnings src/words.test.ts"
+    "test": "node --experimental-strip-types --no-warnings src/words.test.ts && node --experimental-strip-types --no-warnings src/attempt.test.ts"
   },
   "private": true
 }

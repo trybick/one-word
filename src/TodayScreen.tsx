@@ -14,11 +14,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import ToneContour from './components/ToneContour';
 import { IconButton, TopBar } from './components/TopBar';
 import { describeMicFailure, messageForMicError } from './mic';
+import { allowsWordRefresh, canLeaveToday, type Phase } from './attempt';
 import { isCorrect, isPass, ScoreResult, stubScorer as scorer } from './scorer';
 import { colors } from './theme';
 import { TONE_CONTOUR, Tone, Word } from './words';
-
-type Phase = 'idle' | 'recording' | 'scoring' | 'done';
 
 interface Props {
   word: Word;
@@ -41,7 +40,7 @@ export default function TodayScreen({ word, onIdleChange, onOpenHistory, onOpenS
   const player = useAudioPlayer(uri);
   const { playing } = useAudioPlayerStatus(player);
 
-  if (word !== activeWord) {
+  if (word !== activeWord && allowsWordRefresh(phase)) {
     setActiveWord(word);
     setError(null);
     setResult(null);
@@ -49,17 +48,20 @@ export default function TodayScreen({ word, onIdleChange, onOpenHistory, onOpenS
     setPhase('idle');
   }
 
-  const pinyin = word.syllables.map((s) => s.pinyin).join('');
-  const spoken = word.syllables.map((s) => s.spoken).join('');
+  const pinyin = activeWord.syllables.map((s) => s.pinyin).join('');
+  const spoken = activeWord.syllables.map((s) => s.spoken).join('');
   const passed = result !== null && isPass(result);
+  const leaveBlocked = !canLeaveToday(phase);
 
   useEffect(() => {
-    onIdleChange(phase !== 'recording' && phase !== 'scoring');
+    onIdleChange(allowsWordRefresh(phase));
   }, [phase, onIdleChange]);
 
   const startRecording = async () => {
     if (busy.current) return;
     busy.current = true;
+    onIdleChange(false);
+    setPhase('starting');
     setError(null);
     setResult(null);
     setUri(null);
@@ -90,7 +92,7 @@ export default function TodayScreen({ word, onIdleChange, onOpenHistory, onOpenS
       await recorder.stop();
       if (!recorder.uri) throw new Error('no audio was captured');
       setUri(recorder.uri);
-      setResult(await scorer.score(recorder.uri, word));
+      setResult(await scorer.score(recorder.uri, activeWord));
       setPhase('done');
     } catch (e) {
       setError(`Could not score the recording: ${e instanceof Error ? e.message : String(e)}`);
@@ -116,24 +118,40 @@ export default function TodayScreen({ word, onIdleChange, onOpenHistory, onOpenS
     <View style={styles.container}>
       <TopBar
         title="Today"
-        left={<IconButton icon="time-outline" label="History" testID="history-button" onPress={onOpenHistory} />}
-        right={<IconButton icon="settings-outline" label="Settings" testID="settings-button" onPress={onOpenSettings} />}
+        left={
+          <IconButton
+            icon="time-outline"
+            label="History"
+            testID="history-button"
+            disabled={leaveBlocked}
+            onPress={onOpenHistory}
+          />
+        }
+        right={
+          <IconButton
+            icon="settings-outline"
+            label="Settings"
+            testID="settings-button"
+            disabled={leaveBlocked}
+            onPress={onOpenSettings}
+          />
+        }
       />
       <ScrollView contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + 24 }]}>
         <Text testID="word-pinyin" style={styles.pinyin}>
           {pinyin}
         </Text>
         <View style={styles.hanziRow}>
-          <Text style={styles.hanzi}>{word.hanzi}</Text>
+          <Text style={styles.hanzi}>{activeWord.hanzi}</Text>
           <View style={styles.seal}>
             <Text style={styles.sealText}>{'每日\n一词'}</Text>
           </View>
         </View>
-        <Text style={styles.translation}>{word.translation}</Text>
+        <Text style={styles.translation}>{activeWord.translation}</Text>
         {spoken !== pinyin && <Text style={styles.spokenAs}>spoken as {spoken}</Text>}
 
         <View style={styles.contours}>
-          {word.syllables.map((s, i) => {
+          {activeWord.syllables.map((s, i) => {
             const verdict = result?.verdicts[i];
             const overlay = verdict && !isCorrect(verdict) ? TONE_CONTOUR[verdict.actual] : undefined;
             return (
@@ -157,7 +175,7 @@ export default function TodayScreen({ word, onIdleChange, onOpenHistory, onOpenS
         {result && (
           <View testID="result" style={styles.result}>
             <View style={styles.verdicts}>
-              {word.syllables.map((s, i) => {
+              {activeWord.syllables.map((s, i) => {
                 const verdict = result.verdicts[i];
                 const correct = isCorrect(verdict);
                 return (
@@ -191,7 +209,12 @@ export default function TodayScreen({ word, onIdleChange, onOpenHistory, onOpenS
                   <Text style={styles.passedText}>Passed</Text>
                 </View>
               ) : (
-                <Pressable testID="try-again-button" onPress={retry} style={styles.tryAgain}>
+                <Pressable
+                  testID="try-again-button"
+                  accessibilityRole="button"
+                  accessibilityLabel="Try again"
+                  onPress={retry}
+                  style={styles.tryAgain}>
                   <Text style={styles.tryAgainText}>Try again</Text>
                 </Pressable>
               )}
@@ -209,7 +232,7 @@ export default function TodayScreen({ word, onIdleChange, onOpenHistory, onOpenS
           testID="record-button"
           accessibilityRole="button"
           accessibilityLabel={phase === 'recording' ? 'Stop recording' : 'Record'}
-          disabled={phase === 'scoring'}
+          disabled={phase === 'scoring' || phase === 'starting'}
           onPress={phase === 'recording' ? stopRecording : startRecording}
           style={[styles.recordRing, phase === 'recording' && styles.recordRingActive]}>
           <View style={styles.recordInner}>
@@ -217,7 +240,7 @@ export default function TodayScreen({ word, onIdleChange, onOpenHistory, onOpenS
           </View>
         </Pressable>
         <Text style={styles.recordLabel}>
-          {phase === 'recording' ? 'Stop' : phase === 'scoring' ? 'Scoring…' : 'Record'}
+          {phase === 'recording' ? 'Stop' : phase === 'scoring' ? 'Scoring…' : phase === 'starting' ? 'Starting…' : 'Record'}
         </Text>
       </ScrollView>
     </View>
